@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vault-broker — a restricted MCP facade over warden-mcp.
+"""warden-gate — a restricted MCP facade over warden-mcp.
 
 Agent sees ONLY the configured organization collection. Anything that exists
 only in the personal vault becomes an approval request the owner resolves in
@@ -38,7 +38,7 @@ COLLECTION_ID = os.environ["COLLECTION_ID"]
 COLLECTION_LABEL = os.environ.get("COLLECTION_LABEL", "AgentSecrets")
 UPSTREAM = os.environ.get("UPSTREAM_URL", "http://warden-mcp:3005/sse")
 TOKEN_URL = os.environ.get("RAUTHY_TOKEN_URL", "")
-CLIENT_ID = os.environ.get("RAUTHY_CLIENT_ID", "vault-broker")
+CLIENT_ID = os.environ.get("RAUTHY_CLIENT_ID", "warden-gate")
 CLIENT_SECRET = os.environ.get("RAUTHY_CLIENT_SECRET", "")
 DB_PATH = os.environ.get("BROKER_DB", "/data/broker.db")
 ONCE_TTL = int(os.environ.get("ONCE_TTL_SECONDS", "600"))
@@ -68,7 +68,7 @@ NTFY_URL = os.environ.get("NTFY_URL", "").rstrip("/")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "")
 
-SERVER_NAME = "vault-broker"
+SERVER_NAME = "warden-gate"
 SERVER_VERSION = "0.1.0"
 
 # ------------------------------------------------------------------------ store
@@ -632,7 +632,7 @@ def do_clone(req: dict, agent: str = "") -> dict:
 
 # ------------------------------------------------------------------------- ui
 
-UI_HTML = """<!doctype html><meta charset="utf-8"><title>vault-broker</title>
+UI_HTML = """<!doctype html><meta charset="utf-8"><title>warden-gate</title>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0f1115">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -649,7 +649,7 @@ button{{border:1px solid #2f3540;background:#1d2230;color:#e6e6e6;padding:6px 12
 button.primary{{background:#1f6feb;border-color:#1f6feb}} button.danger{{background:#3d1d22;border-color:#5c2a30}}
 code{{background:#1d2230;padding:1px 5px;border-radius:5px}}
 </style>
-<header><h1>vault-broker</h1><span class="muted">{subtitle}</span></header>
+<header><h1>warden-gate</h1><span class="muted">{subtitle}</span></header>
 <main>{body}</main>"""
 
 
@@ -805,7 +805,7 @@ def ntfy_send(title: str, body: str, links: dict) -> dict:
     if not (NTFY_URL and NTFY_TOPIC):
         return {"ok": False, "skipped": "ntfy-not-configured"}
     headers = {
-        "Title": "vault-broker: approval needed",
+        "Title": "warden-gate: approval needed",
         "Priority": "high",
         "Tags": "key",
         "Actions": "; ".join(
@@ -890,7 +890,7 @@ def decide(rid: str, mode: str) -> tuple[bool, str]:
 
 APPROVE_HTML = """<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>{title} · vault-broker</title>
+<title>{title} · warden-gate</title>
 <style>
 :root{{color-scheme:dark}}
 body{{font:16px/1.6 -apple-system,"PingFang SC",sans-serif;margin:0;padding:28px 20px;background:#0f1115;color:#e6e6e6}}
@@ -939,7 +939,7 @@ def render_approve(rid: str, mode: str, ok: bool | None, msg: str) -> bytes:
     return APPROVE_HTML.format(title=title, subtitle=subtitle, body=body).encode()
 
 
-SW_JS = """// vault-broker service worker — Web Push for the PWA
+SW_JS = """// warden-gate service worker — Web Push for the PWA
 self.addEventListener('push', (event) => {
   let d = {};
   try { d = event.data ? event.data.json() : {}; } catch (e) { d = {}; }
@@ -948,7 +948,7 @@ self.addEventListener('push', (event) => {
     body: d.body || '',
     icon: '/icon.svg',
     badge: '/icon.svg',
-    tag: d.rid || 'vault-broker',
+    tag: d.rid || 'warden-gate',
     renotify: true,
     requireInteraction: true,
     actions,
@@ -1067,7 +1067,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         if path in ("/ui", "/ui/"):
             if not self._ui_authorized():
-                return self._send(401, b"auth required", "text/plain", {"WWW-Authenticate": 'Basic realm="vault-broker"'})
+                return self._send(401, b"auth required", "text/plain", {"WWW-Authenticate": 'Basic realm="warden-gate"'})
             page = render_ui()
             if isinstance(page, bytes):
                 page = page.decode("utf-8", "replace")
@@ -1121,7 +1121,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/ui/approve":
             if not self._ui_authorized():
-                return self._send(401, b"auth required", "text/plain", {"WWW-Authenticate": 'Basic realm="vault-broker"'})
+                return self._send(401, b"auth required", "text/plain", {"WWW-Authenticate": 'Basic realm="warden-gate"'})
             form = parse_qs(self._body().decode())
             rid = (form.get("id") or [""])[0]
             mode = (form.get("mode") or [""])[0]

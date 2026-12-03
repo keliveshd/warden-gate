@@ -1,4 +1,4 @@
-# vault-broker — approval gateway in front of warden-mcp + Vaultwarden.
+# warden-gate — approval gateway in front of warden-mcp + Vaultwarden.
 #
 #   docker compose up -d --build              # broker only
 #   docker compose --profile notify up -d     # + self-hosted ntfy
@@ -7,17 +7,17 @@
 # UPSTREAM_URL can be resolved by container name.
 
 services:
-  vault-broker:
+  warden-gate:
     build: ./broker
-    image: vault-broker:local
-    container_name: vault-broker
+    image: warden-gate:local
+    container_name: warden-gate
     restart: unless-stopped
     env_file: .env
     ports:
       # Bind to loopback when a reverse proxy on the same host terminates TLS.
       - "${BROKER_BIND:-127.0.0.1:3200}:3200"
     volumes:
-      - vault-broker-data:/data
+      - warden-gate-data:/data
     networks:
       - default
       - edge
@@ -31,7 +31,7 @@ services:
 
   ntfy:
     image: binwiederhier/ntfy:latest
-    container_name: vault-broker-ntfy
+    container_name: warden-gate-ntfy
     profiles: ["notify"]
     restart: unless-stopped
     command: ["serve"]
@@ -46,7 +46,7 @@ services:
       - "${NTFY_BIND:-127.0.0.1:2586}:80"
 
 volumes:
-  vault-broker-data:
+  warden-gate-data:
   ntfy-cache:
 
 networks:

@@ -44,7 +44,7 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Output of `docker compose logs vault-broker` around the failure, and `/healthz`.
+      description: Output of `docker compose logs warden-gate` around the failure, and `/healthz`.
       render: shell
     validations:
       required: false

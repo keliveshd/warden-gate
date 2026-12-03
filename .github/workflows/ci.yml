@@ -54,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build image
-        run: docker build -t vault-broker:ci ./broker
+        run: docker build -t warden-gate:ci ./broker
       - name: Smoke test
         run: |
           docker run -d --name vb -p 3200:3200 \
@@ -62,7 +62,7 @@ jobs:
             -e COLLECTION_ID=00000000-0000-0000-0000-000000000002 \
             -e UI_PASS=ci-pass \
             -e APPROVE_SECRET="$(openssl rand -hex 16)" \
-            -e BROKER_DB=/tmp/broker.db vault-broker:ci
+            -e BROKER_DB=/tmp/broker.db warden-gate:ci
           for i in $(seq 1 20); do
             if curl -fsS http://127.0.0.1:3200/healthz; then ok=1; break; fi
             sleep 1

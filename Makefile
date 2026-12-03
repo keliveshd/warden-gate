@@ -40,7 +40,7 @@ down: ## Stop the stack
 	docker compose down
 
 logs: ## Follow broker logs
-	docker compose logs -f --tail=100 vault-broker
+	docker compose logs -f --tail=100 warden-gate
 
 e2e: ## Run the end-to-end smoke script against a running broker
 	./scripts/e2e.sh

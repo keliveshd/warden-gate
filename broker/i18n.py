@@ -1,4 +1,4 @@
-"""User-facing copy for vault-broker, kept out of the server module.
+"""User-facing copy for warden-gate, kept out of the server module.
 
 Two locales ship: `zh` (default) and `en`. A deployment selects one with
 ``BROKER_LANG=zh|en``. Agent-facing strings (tool names, JSON payloads) stay in
@@ -31,7 +31,7 @@ EN: dict[str, str] = {
     "action.clone": "Clone",
     "action.deny": "Deny",
     "push.test_title": "Test notification",
-    "push.test_body": "the vault-broker push channel works",
+    "push.test_body": "the warden-gate push channel works",
     # ---- owner console
     "ui.subtitle": "collection access approvals",
     "ui.request_line": "request {rid} · agent: {agent} · {when}",
@@ -64,7 +64,7 @@ EN: dict[str, str] = {
     "push.failed": "failed: ",
     "push.sent": "test sent",
     # ---- approve page
-    "approve.page_title": "vault-broker approval",
+    "approve.page_title": "warden-gate approval",
     "approve.title": "Password access request",
     "approve.subtitle": "tap one button; the link stops working afterwards",
     "approve.done": "done",
@@ -76,7 +76,7 @@ EN: dict[str, str] = {
     "approve.meta": "agent: {agent} · reason: {reason}",
     "approve.invalid_sig": "invalid or expired link",
     # ---- PWA
-    "pwa.name": "vault-broker approvals",
+    "pwa.name": "warden-gate approvals",
     "pwa.short_name": "Approvals",
 }
 
@@ -96,7 +96,7 @@ ZH: dict[str, str] = {
     "action.clone": "克隆进集合",
     "action.deny": "拒绝",
     "push.test_title": "测试通知",
-    "push.test_body": "vault-broker 推送通道正常",
+    "push.test_body": "warden-gate 推送通道正常",
     "ui.subtitle": "集合访问审批",
     "ui.request_line": "请求 {rid} · 来源 agent: {agent} · {when}",
     "ui.reason": "理由：{reason}",
@@ -125,7 +125,7 @@ ZH: dict[str, str] = {
     "push.denied": "权限被拒绝",
     "push.failed": "失败：",
     "push.sent": "已发送测试",
-    "approve.page_title": "vault-broker 审批",
+    "approve.page_title": "warden-gate 审批",
     "approve.title": "密码访问申请",
     "approve.subtitle": "点一个按钮即可，操作一次后失效",
     "approve.done": "已处理",
@@ -136,7 +136,7 @@ ZH: dict[str, str] = {
     "approve.item": "条目：{term}",
     "approve.meta": "来源 agent：{agent} · 理由：{reason}",
     "approve.invalid_sig": "签名无效或已过期",
-    "pwa.name": "vault-broker 审批",
+    "pwa.name": "warden-gate 审批",
     "pwa.short_name": "审批",
 }
 

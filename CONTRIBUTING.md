@@ -6,8 +6,8 @@ compose file, one nginx snippet. Keep it that way if you can.
 ## Setup
 
 ```bash
-git clone https://github.com/<you>/vault-broker.git
-cd vault-broker
+git clone https://github.com/<you>/warden-gate.git
+cd warden-gate
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r broker/requirements-dev.txt
 python -m unittest discover -s tests -v

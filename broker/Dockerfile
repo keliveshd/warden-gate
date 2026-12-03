@@ -1,4 +1,4 @@
-# vault-broker runtime.
+# warden-gate runtime.
 #
 # Debian slim rather than Alpine: `cryptography` (pulled in by pywebpush) ships
 # manylinux wheels, while a musl build would compile Rust from source at build time.

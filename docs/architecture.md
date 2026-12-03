@@ -2,7 +2,7 @@
 
 ```
 ┌──────────────┐   MCP/HTTP   ┌───────────────┐   MCP/HTTP   ┌──────────────┐
-│  AI agent    │ ───────────► │  vault-broker │ ───────────► │  warden-mcp  │
+│  AI agent    │ ───────────► │  warden-gate │ ───────────► │  warden-mcp  │
 │  (any client)│  Bearer tok  │  :3200        │  docker net  │  :3005       │
 └──────────────┘              └───┬───────┬───┘              └──────┬───────┘
                                   │       │                          │

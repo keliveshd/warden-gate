@@ -50,7 +50,7 @@ custom title with CJK characters will reproduce the error.
 
 ## `docker compose up -d` did not pick up code changes
 
-A bind-mounted file is not a rebuild. `docker restart vault-broker` restarts the
+A bind-mounted file is not a rebuild. `docker restart warden-gate` restarts the
 process; `docker compose up -d --build` rebuilds the image.
 
 ## `/ui` returns 500 and the log says `Permission denied` on an auth file

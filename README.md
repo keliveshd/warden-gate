@@ -1,8 +1,8 @@
-# vault-broker
+# warden-gate
 
 **A human-in-the-loop approval gateway for AI agents that need passwords.**
 
-`vault-broker` is a small MCP server that sits in front of
+`warden-gate` is a small MCP server that sits in front of
 [warden-mcp](https://github.com/icoretech/warden-mcp) and a
 [Vaultwarden](https://github.com/dani-garcia/vaultwarden)/Bitwarden vault.
 
@@ -23,7 +23,7 @@ short-lived **HMAC-signed link** — no login state ever travels in a notificati
 
 ```
          ┌────────────┐   MCP    ┌──────────────┐  MCP   ┌──────────────┐
- agent ──►      │ vault-broker │ ──────► │  warden-mcp  │ ─────►│ Vaultwarden  │
+ agent ──►      │ warden-gate │ ──────► │  warden-mcp  │ ─────►│ Vaultwarden  │
          │  (this repo) │         │  (upstream)  │        │   (bw API)   │
          └──────┬───────┘         └──────────────┘        └──────────────┘
                 │  approval request
@@ -38,7 +38,7 @@ short-lived **HMAC-signed link** — no login state ever travels in a notificati
 Because "give the agent my password manager" is not an acceptable blast radius.
 The official Bitwarden MCP server is stdio-only and explicitly documented as
 never to be exposed on a network; a general-purpose vault MCP exposes search,
-create, move and delete over the entire account. `vault-broker` narrows that to:
+create, move and delete over the entire account. `warden-gate` narrows that to:
 
 - **one collection** as the agent's visible universe (`vault_search`, `vault_get`);
 - **no silent access** to anything else — personal items require an owner decision;
@@ -63,8 +63,8 @@ create, move and delete over the entire account. `vault-broker` narrows that to:
 ## Quick start
 
 ```bash
-git clone https://github.com/<you>/vault-broker.git
-cd vault-broker
+git clone https://github.com/<you>/warden-gate.git
+cd warden-gate
 cp .env.example .env          # fill in ORG_ID / COLLECTION_ID / UI_PASS ...
 python3 broker/gen-vapid.py >> .env
 docker compose up -d --build

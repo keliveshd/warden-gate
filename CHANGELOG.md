@@ -14,7 +14,7 @@ All notable changes are documented here. The format follows
 
 ### Changed
 - Default `COLLECTION_LABEL` is now `AgentSecrets` and the default IdP client id is
-  `vault-broker`, so a fresh checkout carries no deployment-specific naming.
+  `warden-gate`, so a fresh checkout carries no deployment-specific naming.
 
 ## [0.1.0] — 2026-12-03
 

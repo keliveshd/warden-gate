@@ -1,7 +1,8 @@
 [project]
-name = "vault-broker"
+name = "warden-gate"
 version = "0.1.0"
 description = "Human-in-the-loop approval gateway for AI agents that need passwords"
+authors = [{ name = "warden-gate contributors" }]
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -17,8 +18,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/<you>/vault-broker"
-Issues = "https://github.com/<you>/vault-broker/issues"
+Homepage = "https://github.com/keliveshd/warden-gate"
+Issues = "https://github.com/keliveshd/warden-gate/issues"
 
 [tool.ruff]
 line-length = 100

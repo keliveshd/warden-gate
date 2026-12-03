@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BROKER = ROOT / "broker"
 
-_TMP = Path(tempfile.mkdtemp(prefix="vault-broker-tests-"))
+_TMP = Path(tempfile.mkdtemp(prefix="warden-gate-tests-"))
 
 os.environ.setdefault("ORG_ID", "00000000-0000-0000-0000-000000000001")
 os.environ.setdefault("COLLECTION_ID", "00000000-0000-0000-0000-000000000002")

@@ -1,6 +1,6 @@
 # Deployment
 
-Reference topology: one host running Vaultwarden, `warden-mcp`, `vault-broker` and
+Reference topology: one host running Vaultwarden, `warden-mcp`, `warden-gate` and
 a reverse proxy (nginx + njs, Caddy, Traefik — any of them).
 
 ## 1. Prerequisites
@@ -42,7 +42,7 @@ curl -s localhost:3200/healthz | jq
 
 ## 4. Reverse proxy
 
-See [`deploy/nginx/broker.conf.snippet`](../deploy/nginx/broker.conf.snippet).
+See [`deploy/nginx/warden-gate.conf.snippet`](../deploy/nginx/warden-gate.conf.snippet).
 
 Key routing rules:
 
@@ -80,19 +80,19 @@ asserting the state transitions.
 
 | Task | Command |
 |---|---|
-| Restart after editing `app.py` | `docker restart vault-broker` |
-| Rebuild after dependency change | `docker compose up -d --build vault-broker` |
+| Restart after editing `app.py` | `docker restart warden-gate` |
+| Rebuild after dependency change | `docker compose up -d --build warden-gate` |
 | Rotate approval links | change `APPROVE_SECRET`, restart |
 | Rotate push keys | regenerate VAPID, restart, re-subscribe every device |
-| Inspect state | `docker exec vault-broker python -c "import sqlite3;…"` or `/ui` history |
+| Inspect state | `docker exec warden-gate python -c "import sqlite3;…"` or `/ui` history |
 | Prune old rows | `DELETE FROM requests WHERE created_at < strftime('%s','now') - 30*86400;` |
 
-Back up the `vault-broker-data` volume if the audit trail matters. It holds request
+Back up the `warden-gate-data` volume if the audit trail matters. It holds request
 metadata only.
 
 ## 8. Upgrades
 
-Pin the image tag you deploy (`vault-broker:0.1.0`) and read
+Pin the image tag you deploy (`warden-gate:0.1.0`) and read
 [CHANGELOG.md](../CHANGELOG.md) before moving. The SQLite schema is created with
 `CREATE TABLE IF NOT EXISTS`; a migration is only needed when a column changes.
 

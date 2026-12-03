@@ -1,6 +1,6 @@
-# vault-broker — reference nginx vhost.
+# warden-gate — reference nginx vhost.
 #
-# Assumes nginx runs in a container on the same docker network as vault-broker and
+# Assumes nginx runs in a container on the same docker network as warden-gate and
 # can resolve it by name. Adjust ACME paths, certificate names and the IdP block.
 #
 #   /mcp                          internet + IdP token  (auth_request)
@@ -29,7 +29,7 @@ server {
 
     # containers are resolved at request time, not at startup
     resolver 127.0.0.11 valid=10s ipv6=off;
-    set $broker http://vault-broker:3200;
+    set $broker http://warden-gate:3200;
     set $idp    http://idp:8080;
     set $idp_secret "REPLACE_ME";   # better: include a file with chmod 600
 
