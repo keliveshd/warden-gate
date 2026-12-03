@@ -127,6 +127,17 @@ self-hosted ntfy; subscribe your phone to `NTFY_TOPIC`. Non-ASCII notification
 titles are not supported by ntfy's HTTP headers, so titles are fixed English and
 the item name travels in the body.
 
+## Languages
+
+Every user-facing string lives in [`broker/i18n.py`](broker/i18n.py); `app.py`
+holds none. Two locales ship, `zh` (default) and `en`, selected with
+`BROKER_LANG`. Agent-facing payloads — tool names, JSON keys, statuses — stay
+English in both, because they are the machine contract.
+
+Adding a locale is one dictionary in that file; missing keys fall back to
+English, and `tests/test_i18n.py` fails if the tables drift apart, if a
+placeholder is dropped from a translation, or if copy leaks back into `app.py`.
+
 ## Security posture
 
 See [docs/security-model.md](docs/security-model.md) for the full threat model.

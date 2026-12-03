@@ -6,6 +6,16 @@ All notable changes are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `BROKER_LANG` (`zh` default, `en`) with all console, notification and approval-page
+  copy moved to `broker/i18n.py`; agent-facing payloads stay English.
+- `tests/test_i18n.py`: locale key/placeholder parity, no-CJK-in-English, and a guard
+  that fails if user-facing copy reappears in `app.py`.
+
+### Changed
+- Default `COLLECTION_LABEL` is now `AgentSecrets` and the default IdP client id is
+  `vault-broker`, so a fresh checkout carries no deployment-specific naming.
+
 ## [0.1.0] — 2026-12-03
 
 First public extraction of the broker that had been running against a
