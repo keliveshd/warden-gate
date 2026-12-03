@@ -86,6 +86,36 @@ agent ─►│ warden-gate│ ──────────► │ Rust：加�
 客户端因此这样用：从只对内网开放的 `/token` 取 token，放内存里，调 `/mcp` 时带
 `Authorization: Bearer …`，将过期前再取——agent 手上不需要 IdP 的 client secret。
 
+## 三种鉴权模式
+
+门面有三种状态，取决于你配了什么：
+
+| 模式 | 触发条件 | 谁校验 `/mcp` |
+| --- | --- | --- |
+| `idp` | 配了 `RAUTHY_TOKEN_URL` + `RAUTHY_INTROSPECT_URL` | IdP，走 introspection（缓存 60 秒，IdP 不可达即 503 拒绝） |
+| `token` | 只配了 `GATE_TOKEN` | 门面自己比对 Bearer 与共享密钥 |
+| `open` | 两个都没配 | 反代负责，门面信任任何到达的请求 |
+
+`GET /healthz` 会报出当前模式，配错了 curl 一下就知道。`token` 模式下
+`GET /token`（内网端口）直接返回那个共享密钥，客户端流程和 `idp` 模式完全一致：
+先在内网取 token，再带它调 `/mcp`。把 Rauthy 换成一个环境变量正是这套设计的
+目的——两台容器的家用环境不该为了发一个凭据而架一套 OIDC。
+
+## 审批推送
+
+没人看到的审批等于 agent 卡死，所以 `/approve` 链接也可以走 Web Push：
+
+- `warden-gate --gen-vapid` 打印 `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY`。
+- 在内网打开 `/ui`，装成 PWA（iOS：分享 → 添加到主屏幕，未安装的应用收不到
+  推送），点**开启推送**，service worker 会把订阅 POST 到 `/push/subscribe`。
+- 有工具调用落到 `pending` 时，门面把 `{title, body, request_id, url}` 发给
+  所有已存订阅。点通知打开 `/approve?id=…&mode=ask`，页面上是三个**重新签名**
+  的按钮。
+- 推送是尽力而为：订阅失效（404/410）会被剔除，请求本身仍然留在 `/ui` 里等。
+
+加密在进程内实现（RFC 8291 `aes128gcm` + ES256 VAPID），镜像不需要 OpenSSL
+绑定；载荷离开本机前就是密文，推送服务只看到一堆字节。
+
 ## 快速开始
 
 ```bash
@@ -128,8 +158,8 @@ make image     # 多阶段构建，最终镜像约 90 MB
 
 ## 状态
 
-`0.3.0`：Rust 服务是主线；推送与 PWA 保留在
-[路线图](docs/roadmap.md)。`1.0` 之前允许破坏性变更。
+`0.4.0`：Rust 服务是主线，审批推送（RFC 8291 + VAPID）、控制台 PWA 和不依赖
+IdP 的共享密钥模式已经落地。`1.0` 之前允许破坏性变更。
 
 ## 许可
 

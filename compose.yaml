@@ -11,6 +11,9 @@ services:
       # Internal listener: /token, /ui, /healthz. Bind to loopback and let the
       # reverse proxy publish it on a LAN/VPN-only port.
       - "127.0.0.1:3201:3201"
+    # Push subscriptions live next to the request ledger in the same volume.
+    environment:
+      - PUSH_SUBS_FILE=/data/push_subs.jsonl
     volumes:
       - warden-gate-data:/data
     healthcheck:

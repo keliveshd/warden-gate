@@ -140,3 +140,35 @@ cd rust && cargo build --release
 ```
 
 The binary needs no runtime files and stores the ledger at `GATE_DB`.
+
+## Approval push
+
+```bash
+docker compose run --rm warden-gate /usr/local/bin/warden-gate --gen-vapid
+# or, locally: cargo run -- --gen-vapid
+```
+
+Paste both lines into `.env`, then `docker compose up -d`. Open
+`https://<your-host>/ui`, sign in, install the console as a PWA (iOS requires
+the installed app for Web Push), and press **Enable push**. `/push/test`
+sends a dummy notification so you can verify permissions without waiting for a
+real request.
+
+Subscriptions are stored in `PUSH_SUBS_FILE` (default `/data/push_subs.jsonl`)
+next to the request ledger. Deleting that file only unsubscribes devices; it
+does not touch pending requests.
+
+`GET /push/vapid` serves the public key, which is why the console never embeds
+it. If `VAPID_PRIVATE_KEY` is missing the endpoints answer `501` and the console
+shows "push not configured" — everything else keeps working.
+
+## Auth modes at a glance
+
+| Mode | Required variables | Use when |
+| --- | --- | --- |
+| `token` | `GATE_TOKEN` | one credential, no IdP, clients fetch it from the internal `/token` |
+| `idp` | `RAUTHY_TOKEN_URL`, `RAUTHY_INTROSPECT_URL`, `RAUTHY_CLIENT_ID`, `RAUTHY_CLIENT_SECRET` | you already run Rauthy/Keycloak and want per-client revocation |
+| `open` | none | the reverse proxy already authenticates (mTLS, OIDC proxy, VPN only) |
+
+`/healthz` echoes the active mode, and `/token` only exists on the internal
+listener — the public port answers `404` for it in every mode.

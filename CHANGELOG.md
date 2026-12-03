@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.0] — 2026-12-03
+
+### Added
+- Web Push approvals: RFC 8291 `aes128gcm` encryption and ES256 VAPID are
+  implemented in-tree (`src/push.rs`), so the image needs no OpenSSL bindings.
+  `--gen-vapid` prints a key pair; `/push/*` manages subscriptions; a pending
+  request notifies every device with a link to `/approve?mode=ask`.
+- Console PWA: `/manifest.webmanifest`, `/sw.js`, `/icon.svg` and
+  `/ui/push.js`, so the console installs to a home screen and can subscribe.
+- Shared-token auth mode (`GATE_TOKEN`): `/mcp` verifies a bearer token without
+  any identity provider, and `/token` serves the same value on the internal
+  listener. `/healthz` reports `idp`, `token` or `open`.
+- `PUSH_SUBS_FILE`, `PUSH_TTL_SECONDS`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`,
+  `GATE_TOKEN` configuration, documented in `.env.example`.
+
+### Changed
+- `/token` answers `404` on the public listener in every mode; it is a LAN-only
+  route by design.
+- Startup log prints the resolved auth mode instead of only "edge".
+
+
 All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

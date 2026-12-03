@@ -101,6 +101,42 @@ A client then looks like this: fetch a token from the LAN-only `/token`, keep it
 in memory, call `/mcp` with `Authorization: Bearer …`, and re-fetch when it is
 close to expiry — the agent never needs the IdP's client secret.
 
+## Choosing an auth mode
+
+The gate knows three states, decided by what you configure:
+
+| Mode | Trigger | Who authenticates `/mcp` |
+| --- | --- | --- |
+| `idp` | `RAUTHY_TOKEN_URL` + `RAUTHY_INTROSPECT_URL` | the IdP, via introspection (cached 60 s, fail-closed 503) |
+| `token` | `GATE_TOKEN` set, no IdP | the gate, by comparing a bearer token to the shared secret |
+| `open` | neither | your reverse proxy — the gate trusts whoever reaches it |
+
+`GET /healthz` reports the active mode, so a misconfigured deployment is one
+curl away from being obvious. In `token` mode `GET /token` (internal listener)
+returns the shared secret, which keeps the client flow identical to `idp` mode:
+fetch a token from the LAN, then call `/mcp` with it. Replacing Rauthy with a
+single environment variable is the whole point — a two-container homelab should
+not need an OIDC provider to hand out one credential.
+
+## Approval push
+
+An approval nobody sees is a stalled agent, so `/approve` links can also arrive
+as a Web Push notification:
+
+- `warden-gate --gen-vapid` prints `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY`.
+- Open `/ui` over the LAN, install it as a PWA (iOS: Share → Add to Home
+  Screen — Web Push only works from an installed app), then press **Enable
+  push**. The service worker posts its subscription to `/push/subscribe`.
+- When a tool call lands in `pending`, the gate sends `{title, body,
+  request_id, url}` to every stored subscription. Tapping it opens
+  `/approve?id=…&mode=ask`, which shows the three freshly signed buttons.
+- Push is best-effort: a dead subscription (404/410) is dropped, and the
+  request stays pending in `/ui` either way.
+
+Encryption is implemented in-tree (RFC 8291 `aes128gcm` + ES256 VAPID) so the
+image stays free of OpenSSL bindings; the payload never leaves the box in
+plaintext, and the push service sees only ciphertext.
+
 ## Quick start
 
 ```bash
@@ -150,9 +186,9 @@ and the threat list.
 
 ## Status
 
-`0.3.0` — the Rust server is the product; push notifications and the PWA from the
-Python era are on the [roadmap](docs/roadmap.md). Breaking changes are allowed
-until `1.0`.
+`0.4.0` — the Rust server is the product. Approval push (RFC 8291 + VAPID),
+the console PWA and a shared-token mode that needs no identity provider are in.
+Breaking changes are allowed until `1.0`.
 
 ## License
 

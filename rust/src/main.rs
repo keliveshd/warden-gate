@@ -4,6 +4,7 @@ mod bw;
 mod crypto;
 mod mcp;
 mod oauth;
+mod push;
 mod store;
 
 use std::net::SocketAddr;
@@ -20,6 +21,7 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
+use std::sync::Arc;
 
 use bw::{Client, Creds, Item};
 use crypto::Result as CResult;
@@ -56,6 +58,11 @@ pub struct Config {
     pub auth_cache_secs: u64,
     /// Optional shared secret required on `/token` (in addition to the network).
     pub internal_token: String,
+    /// base64url P-256 scalar used to sign VAPID JWTs; empty disables push.
+    pub vapid_private: String,
+    pub vapid_subject: String,
+    pub push_ttl: u32,
+    pub push_path: String,
 }
 
 impl Config {
@@ -87,6 +94,10 @@ impl Config {
             rauthy_client_secret: env("RAUTHY_CLIENT_SECRET", ""),
             auth_cache_secs: env("AUTH_CACHE_SECONDS", "60").parse().unwrap_or(60),
             internal_token: env("GATE_INTERNAL_TOKEN", ""),
+            vapid_private: env("VAPID_PRIVATE_KEY", ""),
+            vapid_subject: env("VAPID_SUBJECT", "mailto:admin@example.com"),
+            push_ttl: env("PUSH_TTL_SECONDS", "300").parse().unwrap_or(300),
+            push_path: env("PUSH_SUBS_FILE", "/data/push_subs.jsonl"),
             debug: env("GATE_DEBUG", "") == "1",
         }
     }
@@ -97,6 +108,7 @@ pub struct AppState {
     pub client: Mutex<Client>,
     pub store: Store,
     pub oauth: Option<oauth::Oauth>,
+    pub push: push::Pusher,
     user_id: Mutex<String>,
 }
 
@@ -125,9 +137,22 @@ impl AppState {
         } else {
             None
         };
+        let vapid = if cfg.vapid_private.is_empty() {
+            None
+        } else {
+            match push::Vapid::from_b64(&cfg.vapid_private, &cfg.vapid_subject) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("VAPID_PRIVATE_KEY rejected: {e}; push disabled");
+                    None
+                }
+            }
+        };
+        let pusher = push::Pusher::open(&cfg.push_path, vapid, cfg.push_ttl);
         Self {
             cfg,
             client: Mutex::new(client),
+            push: pusher,
             store,
             oauth,
             user_id: Mutex::new(String::new()),
@@ -172,7 +197,36 @@ impl AppState {
             return Ok(existing);
         }
         let req = mcp::make_request(term, args, item, self.cfg.request_ttl);
-        Ok(self.store.add(req))
+        let saved = self.store.add(req);
+        self.notify(&saved);
+        Ok(saved)
+    }
+
+    /// Fan a new pending request out to every registered device. The send
+    /// runs on a detached thread so a slow push service never delays MCP.
+    fn notify(&self, req: &Request) {
+        if !self.push.enabled() {
+            return;
+        }
+        let who = if req.agent.is_empty() {
+            "an agent".to_string()
+        } else {
+            req.agent.clone()
+        };
+        let payload = json!({
+            "title": "warden-gate",
+            "body": format!("{who} wants {}", req.item_name),
+            "request_id": req.id,
+            "url": format!("{}/approve?id={}&mode=ask", self.cfg.public_base, req.id),
+        });
+        let pusher = self.push.clone();
+        std::thread::spawn(move || {
+            let (sent, dropped, errors) = pusher.broadcast(&payload);
+            eprintln!(
+                "push: sent={sent} dropped={dropped} errors={}",
+                errors.join("; ")
+            );
+        });
     }
 
     pub fn expire_if_needed(&self, id: &str) -> Option<Request> {
@@ -276,12 +330,17 @@ async fn healthz(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
     };
     let auth = match st.oauth.as_ref() {
         Some(o) => json!({
-            "mode": "bearer",
+            "mode": "idp",
             "token_url": o.token_url,
             "introspect_url": o.introspect_url,
             "service_token": o.service_token().ok().map(|t| t.json()),
         }),
-        None => json!({ "mode": "edge" }),
+        None if !st.cfg.gate_token.is_empty() => json!({
+            "mode": "token",
+            "token_url": "/token",
+            "note": "shared secret; no identity provider involved",
+        }),
+        None => json!({ "mode": "open", "note": "no bearer enforcement: the edge owns auth" }),
     };
     Json(json!({
         "status": "ok",
@@ -293,25 +352,11 @@ async fn healthz(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
         "requests": st.store.rows.lock().map(|r| r.len()).unwrap_or(0),
         "listeners": { "public": st.cfg.port, "internal": st.cfg.internal_port },
         "auth": auth,
+        "push": { "enabled": st.push.enabled(), "subs": st.push.count() },
     }))
 }
 
-async fn mcp_endpoint(
-    State(st): State<std::sync::Arc<AppState>>,
-    headers: HeaderMap,
-    body: String,
-) -> Response {
-    if !st.cfg.gate_token.is_empty() {
-        let ok = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(|t| t == st.cfg.gate_token)
-            .unwrap_or(false);
-        if !ok {
-            return (StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
-        }
-    }
+async fn mcp_endpoint(State(st): State<std::sync::Arc<AppState>>, body: String) -> Response {
     let req: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => return Json(mcp::err_json(-32700, &format!("parse error: {e}"))).into_response(),
@@ -442,7 +487,19 @@ async fn require_bearer(
     next: Next,
 ) -> Response {
     let Some(oauth) = st.oauth.as_ref() else {
-        return next.run(req).await; // edge owns authentication
+        if st.cfg.gate_token.is_empty() {
+            return next.run(req).await; // no provider, no secret: the edge owns auth
+        }
+        let ok = oauth_shared_ok(&headers, &st.cfg.gate_token);
+        if !ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [("www-authenticate", "Bearer realm=\"warden-gate\"")],
+                "bearer token required",
+            )
+                .into_response();
+        }
+        return next.run(req).await;
     };
     let Some(token) = oauth::bearer(&headers) else {
         return (
@@ -484,13 +541,6 @@ async fn token(
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    let Some(oauth) = st.oauth.as_ref() else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({ "error": "no identity provider configured" })),
-        )
-            .into_response();
-    };
     if !st.cfg.internal_token.is_empty() {
         let ok = headers
             .get("x-gate-token")
@@ -500,6 +550,24 @@ async fn token(
             return (StatusCode::FORBIDDEN, "x-gate-token required").into_response();
         }
     }
+    let Some(oauth) = st.oauth.as_ref() else {
+        if st.cfg.gate_token.is_empty() {
+            return (
+                StatusCode::NOT_IMPLEMENTED,
+                Json(json!({ "error": "no identity provider and no GATE_TOKEN configured" })),
+            )
+                .into_response();
+        }
+        // Simple mode: the shared secret is the token. Nothing to mint, so the
+        // same value comes back every time and agents can cache it forever.
+        return Json(json!({
+            "access_token": st.cfg.gate_token,
+            "token_type": "Bearer",
+            "expires_in": 0,
+            "source": "gate_token",
+        }))
+        .into_response();
+    };
     if matches!(q.refresh.as_deref(), Some("1") | Some("true")) {
         oauth.forget_service_token();
     }
@@ -523,6 +591,39 @@ async fn approve(
     State(st): State<std::sync::Arc<AppState>>,
     Query(q): Query<DecideQuery>,
 ) -> Response {
+    if q.mode == "ask" {
+        let Some(req) = st.store.get(&q.id) else {
+            return (StatusCode::NOT_FOUND, "unknown request").into_response();
+        };
+        let link = |mode: &str| {
+            format!(
+                "/approve?id={}&mode={}&{}",
+                q.id,
+                mode,
+                sign(&st, &q.id, mode)
+            )
+        };
+        let page = format!(
+            "<!doctype html><meta charset=utf-8>\
+             <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+             <title>warden-gate</title>\
+             <style>body{{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:1.4rem;background:#0f1115;color:#e6e8ee}}\
+             h2{{font-size:1.15rem;margin:0 0 .4rem}}.m{{color:#8b93a7;font-size:.85rem}}\
+             a.b{{display:block;padding:.75rem;margin:.5rem 0;border-radius:8px;background:#2a2f3a;color:#e6e8ee;\
+             text-decoration:none;text-align:center;font-size:.95rem}}a.r{{background:#3a2326}}</style>\
+             <h2>{name}</h2><p class=m>{term} · 状态 {status}</p>\
+             <a class=b href=\"{once}\">用一次（10 分钟）</a>\
+             <a class=b href=\"{clone}\">克隆进集合</a>\
+             <a class=b r href=\"{deny}\">拒绝</a>",
+            name = html_escape(&req.item_name),
+            term = html_escape(&req.term),
+            status = html_escape(&req.status),
+            once = link("once"),
+            clone = link("clone"),
+            deny = link("deny"),
+        );
+        return Html(page).into_response();
+    }
     if !verify(&st, &q.id, &q.mode, q.exp, &q.sig) {
         return (StatusCode::FORBIDDEN, "bad or expired link").into_response();
     }
@@ -583,7 +684,9 @@ async fn ui(State(st): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> R
          .b{{display:inline-block;padding:.35rem .6rem;margin:.15rem;border-radius:6px;background:#2a2f3a;color:#e6e8ee;text-decoration:none;font-size:.85rem}}\
          .r{{background:#3a2326}}a:active{{opacity:.7}}</style>\
          <h1>warden-gate · {label}</h1>\
-         <table>{rows}</table><h1 style=\"margin-top:1.6rem\">最近</h1><table>{hist}</table>",
+         <table>{rows}</table><h1 style=\"margin-top:1.6rem\">最近</h1><table>{hist}</table>\
+         <p class=m id=pushstate style=\"margin-top:1.2rem\">推送未启用</p>\
+         <script src=\"/ui/push.js\"></script>",
         label = html_escape(&st.cfg.collection_label),
     );
     Html(page).into_response()
@@ -605,6 +708,14 @@ async fn ui_approve(
             .into_response(),
         Err(e) => (StatusCode::CONFLICT, e).into_response(),
     }
+}
+
+fn oauth_shared_ok(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| t == token)
 }
 
 fn basic_ok(st: &AppState, headers: &HeaderMap) -> bool {
@@ -642,8 +753,203 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+// ---- Web Push + PWA -------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+struct PushSubBody {
+    endpoint: String,
+    keys: PushKeys,
+}
+
+#[derive(Deserialize)]
+struct EndpointBody {
+    endpoint: String,
+}
+
+async fn push_vapid(State(st): State<Arc<AppState>>) -> Response {
+    match st.push.public_key() {
+        Some(k) => Json(json!({ "key": k })).into_response(),
+        None => (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "push is not configured (set VAPID_PRIVATE_KEY)" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn push_subscribe(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PushSubBody>,
+) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    st.push.upsert(push::Subscription::from_web_push(
+        &body.endpoint,
+        &body.keys.p256dh,
+        &body.keys.auth,
+        &ua,
+    ));
+    Json(json!({ "status": "subscribed", "subscriptions": st.push.count() })).into_response()
+}
+
+async fn push_unsubscribe(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<EndpointBody>,
+) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let removed = st.push.remove(&body.endpoint);
+    Json(json!({ "status": if removed { "removed" } else { "unknown" }, "subscriptions": st.push.count() }))
+        .into_response()
+}
+
+async fn push_test(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let payload = json!({
+        "title": "warden-gate",
+        "body": "push channel works",
+        "url": st.cfg.public_base,
+    });
+    let (sent, dropped, errors) = st.push.broadcast(&payload);
+    Json(json!({ "sent": sent, "dropped": dropped, "errors": errors, "subscriptions": st.push.count() }))
+        .into_response()
+}
+
+const SW_JS: &str = r#"// warden-gate service worker: show approval pushes, open the ask page.
+self.addEventListener('install', (e) => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('push', (event) => {
+  let data = { title: 'warden-gate', body: 'approval needed' };
+  try { data = event.data.json(); } catch (e) {}
+  event.waitUntil(self.registration.showNotification(data.title || 'warden-gate', {
+    body: data.body || '',
+    data: { url: data.url || '/' },
+    tag: data.request_id || undefined,
+    requireInteraction: true,
+  }));
+});
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || '/ui';
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    for (const c of list) { if (c.url === url && 'focus' in c) return c.focus(); }
+    return self.clients.openWindow(url);
+  }));
+});
+"#;
+
+const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<rect width="64" height="64" rx="14" fill="#0f1115"/>
+<path d="M20 30v-6a12 12 0 0 1 24 0v6" fill="none" stroke="#7d8cff" stroke-width="4" stroke-linecap="round"/>
+<rect x="16" y="30" width="32" height="22" rx="5" fill="#7d8cff"/>
+<circle cx="32" cy="41" r="3.4" fill="#0f1115"/>
+</svg>
+"##;
+
+async fn sw_js() -> Response {
+    (
+        [
+            ("content-type", "text/javascript"),
+            ("cache-control", "no-store"),
+        ],
+        SW_JS,
+    )
+        .into_response()
+}
+
+async fn icon(State(_st): State<Arc<AppState>>) -> Response {
+    (
+        [
+            ("content-type", "image/svg+xml"),
+            ("cache-control", "max-age=86400"),
+        ],
+        ICON_SVG,
+    )
+        .into_response()
+}
+
+async fn manifest(State(st): State<Arc<AppState>>) -> Response {
+    Json(json!({
+        "name": "warden-gate approvals",
+        "short_name": "approvals",
+        "start_url": "/ui",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#0f1115",
+        "theme_color": "#0f1115",
+        "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }],
+        "gate": st.cfg.collection_label,
+    }))
+    .into_response()
+}
+
+const PUSH_JS: &str = r#"// Registered by /ui: turn this device into an approval receiver.
+(async () => {
+  const out = document.getElementById('pushstate');
+  const say = (t) => { if (out) out.textContent = t; };
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    say('this browser cannot receive push'); return;
+  }
+  if (Notification.permission === 'denied') { say('notifications are blocked in settings'); return; }
+  try {
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    const r = await fetch('/push/vapid');
+    if (!r.ok) { say('push is not configured on the server'); return; }
+    const { key } = await r.json();
+    const raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw });
+    }
+    const body = { endpoint: sub.endpoint, keys: sub.toJSON().keys };
+    const res = await fetch('/push/subscribe', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    say(res.ok ? 'push enabled on this device' : 'subscription rejected (' + res.status + ')');
+  } catch (e) {
+    say('push setup failed: ' + e);
+  }
+})();
+"#;
+
+async fn ui_push_js() -> Response {
+    (
+        [
+            ("content-type", "text/javascript"),
+            ("cache-control", "no-store"),
+        ],
+        PUSH_JS,
+    )
+        .into_response()
+}
+
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|a| a == "--gen-vapid") {
+        let (private, public) = push::Vapid::generate();
+        println!("VAPID_PRIVATE_KEY={private}");
+        println!("VAPID_PUBLIC_KEY={public}");
+        return;
+    }
     let cfg = Config::from_env();
     if cfg.email.is_empty() || cfg.password.is_empty() {
         eprintln!("BW_EMAIL / BW_PASSWORD are required");
@@ -666,6 +972,9 @@ async fn main() {
         .route_layer(middleware::from_fn_with_state(st.clone(), require_bearer))
         .route("/approve", get(approve))
         .route("/healthz", get(healthz))
+        .route("/sw.js", get(sw_js))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/icon.svg", get(icon))
         .with_state(st.clone());
 
     // Internal surface: console, token minting, health, debug.
@@ -674,7 +983,15 @@ async fn main() {
         .route("/ui", get(ui))
         .route("/ui/approve", get(ui_approve).post(ui_approve))
         .route("/token", get(token))
-        .route("/approve", get(approve));
+        .route("/approve", get(approve))
+        .route("/push/vapid", get(push_vapid))
+        .route("/push/subscribe", post(push_subscribe))
+        .route("/push/unsubscribe", post(push_unsubscribe))
+        .route("/push/test", post(push_test))
+        .route("/ui/push.js", get(ui_push_js))
+        .route("/sw.js", get(sw_js))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/icon.svg", get(icon));
     if st.cfg.debug {
         internal = internal
             .route("/debug/sync", get(debug_sync))
@@ -683,10 +1000,14 @@ async fn main() {
     let internal = internal.with_state(st.clone());
 
     let public_addr = SocketAddr::from(([0, 0, 0, 0], st.cfg.port));
-    eprintln!(
-        "warden-gate public listener on {public_addr} (bearer auth: {})",
-        if st.oauth.is_some() { "on" } else { "edge" }
-    );
+    let mode = if st.oauth.is_some() {
+        "idp"
+    } else if st.cfg.gate_token.is_empty() {
+        "open (edge must authenticate)"
+    } else {
+        "shared token"
+    };
+    eprintln!("warden-gate public listener on {public_addr} (auth: {mode})");
 
     if st.cfg.internal_port == 0 {
         // Single listener: everything on one port, edge must lock it down.
