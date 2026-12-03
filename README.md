@@ -77,6 +77,30 @@ Implementation notes that cost real debugging time, kept here on purpose:
 See [`docs/rust-server.md`](docs/rust-server.md) for the variable reference and
 the crypto table.
 
+## Two ports, one of them boring
+
+`PORT` (3200) is the surface the internet is allowed to see: `/mcp`, `/sse`, the
+signed `/approve` link and `/healthz`. `GATE_INTERNAL_PORT` (3201) carries
+everything an attacker would love — `/token`, `/ui`, `/healthz` — and is bound
+to loopback so only the reverse proxy can reach it. The public listener does not
+even define `/token` and `/ui`: they answer `404` there, which is one less
+allow-list to get wrong.
+
+When `RAUTHY_TOKEN_URL` and `RAUTHY_INTROSPECT_URL` are set, the gate also
+verifies bearer tokens itself:
+
+- `GET /token` (internal) mints a `client_credentials` token and caches it.
+  It refreshes once **80 %** of the lifetime has passed, so a caller never gets a
+  token that dies mid-request; `?refresh=1` forces a new one.
+- `/mcp` calls `POST …/introspect` and caches the verdict for
+  `AUTH_CACHE_SECONDS` (60 s). Unknown token → 401, IdP unreachable → 503
+  (fail-closed). With no IdP configured the gate stays in `edge` mode and leaves
+  authentication to the proxy.
+
+A client then looks like this: fetch a token from the LAN-only `/token`, keep it
+in memory, call `/mcp` with `Authorization: Bearer …`, and re-fetch when it is
+close to expiry — the agent never needs the IdP's client secret.
+
 ## Quick start
 
 ```bash

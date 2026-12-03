@@ -3,13 +3,15 @@
 mod bw;
 mod crypto;
 mod mcp;
+mod oauth;
 mod store;
 
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request as HttpRequest, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -44,6 +46,16 @@ pub struct Config {
     pub once_ttl: u64,
     pub request_ttl: u64,
     pub port: u16,
+    /// Second listener for the LAN-only routes (`/token`, `/ui`, `/healthz`).
+    /// `0` disables it and everything stays on `port`.
+    pub internal_port: u16,
+    pub rauthy_token_url: String,
+    pub rauthy_introspect_url: String,
+    pub rauthy_client_id: String,
+    pub rauthy_client_secret: String,
+    pub auth_cache_secs: u64,
+    /// Optional shared secret required on `/token` (in addition to the network).
+    pub internal_token: String,
 }
 
 impl Config {
@@ -68,6 +80,13 @@ impl Config {
             once_ttl: env("ONCE_TTL_SECONDS", "600").parse().unwrap_or(600),
             request_ttl: env("REQUEST_TTL_SECONDS", "3600").parse().unwrap_or(3600),
             port: env("PORT", "3200").parse().unwrap_or(3200),
+            internal_port: env("GATE_INTERNAL_PORT", "0").parse().unwrap_or(0),
+            rauthy_token_url: env("RAUTHY_TOKEN_URL", ""),
+            rauthy_introspect_url: env("RAUTHY_INTROSPECT_URL", ""),
+            rauthy_client_id: env("RAUTHY_CLIENT_ID", ""),
+            rauthy_client_secret: env("RAUTHY_CLIENT_SECRET", ""),
+            auth_cache_secs: env("AUTH_CACHE_SECONDS", "60").parse().unwrap_or(60),
+            internal_token: env("GATE_INTERNAL_TOKEN", ""),
             debug: env("GATE_DEBUG", "") == "1",
         }
     }
@@ -77,6 +96,7 @@ pub struct AppState {
     pub cfg: Config,
     pub client: Mutex<Client>,
     pub store: Store,
+    pub oauth: Option<oauth::Oauth>,
     user_id: Mutex<String>,
 }
 
@@ -90,10 +110,26 @@ impl AppState {
             client_secret: cfg.client_secret.clone(),
         });
         let store = Store::open(&cfg.db_path);
+        // Authentication by bearer token is only enforced when an IdP is
+        // configured; otherwise the edge is expected to do it (and the gate
+        // says so in /healthz).
+        let oauth = if !cfg.rauthy_token_url.is_empty() && !cfg.rauthy_introspect_url.is_empty() {
+            Some(oauth::Oauth::new(
+                cfg.rauthy_token_url.clone(),
+                cfg.rauthy_introspect_url.clone(),
+                cfg.rauthy_client_id.clone(),
+                cfg.rauthy_client_secret.clone(),
+                cfg.base_url.starts_with("https") && std::env::var("GATE_TLS_INSECURE").is_ok(),
+                cfg.auth_cache_secs,
+            ))
+        } else {
+            None
+        };
         Self {
             cfg,
             client: Mutex::new(client),
             store,
+            oauth,
             user_id: Mutex::new(String::new()),
         }
     }
@@ -238,6 +274,15 @@ async fn healthz(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
         let c = st.client.lock().expect("client lock");
         c.session.is_some()
     };
+    let auth = match st.oauth.as_ref() {
+        Some(o) => json!({
+            "mode": "bearer",
+            "token_url": o.token_url,
+            "introspect_url": o.introspect_url,
+            "service_token": o.service_token().ok().map(|t| t.json()),
+        }),
+        None => json!({ "mode": "edge" }),
+    };
     Json(json!({
         "status": "ok",
         "upstream": st.cfg.base_url,
@@ -246,6 +291,8 @@ async fn healthz(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
         "session": session,
         "pending": st.store.pending().len(),
         "requests": st.store.rows.lock().map(|r| r.len()).unwrap_or(0),
+        "listeners": { "public": st.cfg.port, "internal": st.cfg.internal_port },
+        "auth": auth,
     }))
 }
 
@@ -384,6 +431,81 @@ async fn debug_sync(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
             }))
         }
         Err(e) => Json(json!({ "error": e.to_string() })),
+    }
+}
+
+/// Public listener guard: a valid bearer token, verified by introspection.
+async fn require_bearer(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    req: HttpRequest,
+    next: Next,
+) -> Response {
+    let Some(oauth) = st.oauth.as_ref() else {
+        return next.run(req).await; // edge owns authentication
+    };
+    let Some(token) = oauth::bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Bearer realm=\"warden-gate\"")],
+            "bearer token required",
+        )
+            .into_response();
+    };
+    match oauth.introspect(&token) {
+        Ok(true) => next.run(req).await,
+        Ok(false) => (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Bearer error=\"invalid_token\"")],
+            "token is not active",
+        )
+            .into_response(),
+        Err(e) => {
+            eprintln!("introspection error: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "identity provider unavailable",
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+/// LAN-only: hand out a client-credentials token so agents can refresh without
+/// touching the IdP directly (and without the IdP being reachable from outside).
+async fn token(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    let Some(oauth) = st.oauth.as_ref() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "error": "no identity provider configured" })),
+        )
+            .into_response();
+    };
+    if !st.cfg.internal_token.is_empty() {
+        let ok = headers
+            .get("x-gate-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == st.cfg.internal_token);
+        if !ok {
+            return (StatusCode::FORBIDDEN, "x-gate-token required").into_response();
+        }
+    }
+    if matches!(q.refresh.as_deref(), Some("1") | Some("true")) {
+        oauth.forget_service_token();
+    }
+    match oauth.service_token() {
+        Ok(t) => Json(t.json()).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
     }
 }
 
@@ -536,24 +658,62 @@ async fn main() {
         }
     }
 
-    let app = Router::new()
-        .route("/healthz", get(healthz))
+    // Public surface: the MCP endpoint (bearer-guarded when an IdP is set) and
+    // the signed approval link. Nothing else is reachable from outside.
+    let public = Router::new()
         .route("/mcp", post(mcp_endpoint))
         .route("/sse", post(mcp_endpoint))
+        .route_layer(middleware::from_fn_with_state(st.clone(), require_bearer))
+        .route("/approve", get(approve))
+        .route("/healthz", get(healthz))
+        .with_state(st.clone());
+
+    // Internal surface: console, token minting, health, debug.
+    let mut internal = Router::new()
+        .route("/healthz", get(healthz))
         .route("/ui", get(ui))
         .route("/ui/approve", get(ui_approve).post(ui_approve))
+        .route("/token", get(token))
         .route("/approve", get(approve));
-    let app = if st.cfg.debug {
-        app.route("/debug/sync", get(debug_sync))
-            .route("/debug/delete", get(debug_delete))
-    } else {
-        app
-    };
-    let app = app.with_state(st.clone());
+    if st.cfg.debug {
+        internal = internal
+            .route("/debug/sync", get(debug_sync))
+            .route("/debug/delete", get(debug_delete));
+    }
+    let internal = internal.with_state(st.clone());
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], st.cfg.port));
-    eprintln!("warden-gate listening on {addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
-    axum::serve(listener, app).await.expect("serve");
+    let public_addr = SocketAddr::from(([0, 0, 0, 0], st.cfg.port));
+    eprintln!(
+        "warden-gate public listener on {public_addr} (bearer auth: {})",
+        if st.oauth.is_some() { "on" } else { "edge" }
+    );
+
+    if st.cfg.internal_port == 0 {
+        // Single listener: everything on one port, edge must lock it down.
+        let merged = public.merge(internal);
+        let listener = tokio::net::TcpListener::bind(public_addr)
+            .await
+            .expect("bind");
+        axum::serve(listener, merged).await.expect("serve");
+    } else {
+        let internal_addr = SocketAddr::from(([0, 0, 0, 0], st.cfg.internal_port));
+        eprintln!("warden-gate internal listener on {internal_addr} (/token /ui /healthz)");
+        let (pub_res, int_res) = tokio::join!(
+            async move {
+                let l = tokio::net::TcpListener::bind(public_addr)
+                    .await
+                    .expect("bind public");
+                axum::serve(l, public).await
+            },
+            async move {
+                let l = tokio::net::TcpListener::bind(internal_addr)
+                    .await
+                    .expect("bind internal");
+                axum::serve(l, internal).await
+            }
+        );
+        pub_res.expect("serve public");
+        int_res.expect("serve internal");
+    }
     let _ = B64URL.encode(""); // keep the import honest
 }

@@ -68,6 +68,24 @@ agent ─►│ warden-gate│ ──────────► │ Rust：加�
 
 变量清单与加密细节见 [`docs/rust-server.md`](docs/rust-server.md)。
 
+## 两个端口，其中一个只对内
+
+`PORT`（3200）是允许对外的门面：`/mcp`、`/sse`、签名版 `/approve` 链接和
+`/healthz`。`GATE_INTERNAL_PORT`（3201）承载攻击者最想要的东西——`/token`、
+`/ui`、`/healthz`——只绑本机回环，除反代外无人可达。公开监听上根本不注册
+`/token` 与 `/ui`，在那里访问直接 404，等于少了一份容易写错的放行名单。
+
+只要设了 `RAUTHY_TOKEN_URL` 与 `RAUTHY_INTROSPECT_URL`，门就会自己验 token：
+
+- `GET /token`（内网）签发一个 `client_credentials` token 并缓存，**用到生命周期的
+  80%** 时自动换新，调用方永远拿不到"中途过期"的 token；`?refresh=1` 可强制换新。
+- `/mcp` 会调 `POST …/introspect`，判定结果按 `AUTH_CACHE_SECONDS`（默认 60 秒）
+  缓存。token 无效 → 401，IdP 不可达 → 503（fail-closed）。没配 IdP 时留在
+  `edge` 模式，鉴权交给反代。
+
+客户端因此这样用：从只对内网开放的 `/token` 取 token，放内存里，调 `/mcp` 时带
+`Authorization: Bearer …`，将过期前再取——agent 手上不需要 IdP 的 client secret。
+
 ## 快速开始
 
 ```bash

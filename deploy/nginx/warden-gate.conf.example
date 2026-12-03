@@ -11,7 +11,8 @@
 # Deliberate choices:
 #   * /mcp is the only authenticated-by-IdP route; the Authorization header is
 #     stripped before proxying because the gate does not consume it.
-#   * /ui and /healthz are LAN/VPN only: the console uses its own Basic auth.
+#   * /token, /ui and /healthz live on the internal listener (3201) and are
+#     LAN/VPN only: /token hands out service tokens, /ui uses its own Basic auth.
 #   * /approve is internet-reachable on purpose — the signature is the credential.
 
 server {
@@ -29,6 +30,17 @@ server {
     # fresh IP without reloading nginx.
     set $gate_upstream http://warden-gate:3200;
     resolver 127.0.0.11 valid=10s ipv6=off;
+
+    # Token minting lives on the internal listener; never publish it.
+location = /token {
+        allow 127.0.0.1;
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 100.64.0.0/10;
+        allow fd00::/8;
+        deny all;
+        proxy_pass http://warden-gate:3201/token$is_args$args;
+    }
 
     location /ui {
         allow 127.0.0.1;

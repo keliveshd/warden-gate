@@ -15,6 +15,19 @@ and names.
 
 ## Trust boundaries
 
+There are two listeners, and the trust level differs:
+
+- **public (`PORT`)** — the internet reaches it through the proxy. Only the MCP
+  endpoint, the signed approval link and `/healthz` exist here.
+- **internal (`GATE_INTERNAL_PORT`)** — bound to loopback and published by the
+  proxy on a LAN/VPN-only path. `/token` and the console live here; on the
+  public listener they are not routed at all.
+
+Token handling: the gate never stores bearer tokens, only a 60 s introspection
+verdict cache. The service token it mints for `/token` stays in memory and is
+refreshed at 80 % of its lifetime; rotating `RAUTHY_CLIENT_SECRET` invalidates
+it on the next mint.
+
 1. **Agent ↔ broker** — authenticated by whatever terminates TLS in front of
    `/mcp` (bearer token, client certificate, VPN). The gate trusts that layer and
    scopes access by collection id only.

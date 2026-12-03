@@ -39,6 +39,28 @@ surface.
 | `rust/src/mcp.rs` | tool schemas and dispatch |
 | `rust/src/main.rs` | config from env, axum routes, HMAC signing, Basic auth, decision handler |
 
+## Two listeners
+
+`main` builds two `Router`s over the same `AppState`:
+
+| Router | Bind | Routes |
+|---|---|---|
+| public | `PORT` (3200) | `POST /mcp`, `POST /sse` (bearer middleware), `GET /approve`, `GET /healthz` |
+| internal | `GATE_INTERNAL_PORT` (3201) | `GET /token`, `GET /ui`, `GET /ui/approve`, `GET /approve`, `GET /healthz`, `/debug/*` |
+
+`require_bearer` is a `middleware::from_fn_with_state` layer applied to the MCP
+routes only. It extracts `Authorization: Bearer …`, asks
+`oauth::Oauth::introspect`, caches the verdict for `AUTH_CACHE_SECONDS`, and
+returns 401 on a negative verdict or 503 when the IdP is unreachable
+(fail-closed). With no IdP configured the layer is a pass-through and `/healthz`
+reports `auth.mode = "edge"`.
+
+`oauth::Oauth` also owns the service-token cache used by `GET /token`:
+`service_token()` hands out the cached token until **80 %** of its lifetime has
+elapsed, then mints a new one; `forget_service_token()` drops the cache for
+`?refresh=1`. The token never leaves the process except in that JSON response,
+which is why the route lives on the internal listener.
+
 ## Request lifecycle
 
 1. `vault_get(term)` → the collection is scanned first (`items_in_collection`).

@@ -22,6 +22,10 @@ chmod 600 .env
 Fill in `BW_HOST`, `BW_EMAIL`, `BW_PASSWORD`, `BW_CLIENTID`, `BW_CLIENTSECRET`,
 `ORG_ID`, `COLLECTION_ID`, `UI_USER`, `UI_PASS`, `APPROVE_SECRET`, `PUBLIC_BASE`.
 
+Optional but recommended: `GATE_INTERNAL_PORT=3201` plus the four `RAUTHY_*`
+values. With both set the gate checks bearer tokens itself and mints them on the
+internal listener; without them it stays in `edge` mode (the proxy authenticates).
+
 `PUBLIC_BASE` must be the externally reachable origin — the approval links are
 built from it. `APPROVE_SECRET` and `UI_PASS` should differ and both should be
 random (`openssl rand -hex 24`).
@@ -37,42 +41,79 @@ curl -s localhost:3200/healthz
 ```json
 { "status": "ok", "session": true,
   "collection": "AgentSecrets",
-  "collection_id": "…", "upstream": "http://10.0.0.10:21080" }
+  "collection_id": "…", "upstream": "http://10.0.0.10:21080",
+  "listeners": { "public": 3200, "internal": 3201 },
+  "auth": { "mode": "bearer", "token_url": "…", "introspect_url": "…",
+            "service_token": { "expires_in": 71320 } } }
 ```
 
 `session: true` means the API-key login succeeded and the org key is unwrapped.
 If it stays `false`, check the logs: `prelogin: kdf=0 iterations=600000` then
 `login ok` should appear at startup.
 
-## 4. Put authentication in front of `/mcp`
+## 4. Expose it safely
 
-The gate assumes the edge authenticates callers. The annotated reference lives in
-`deploy/nginx/warden-gate.conf.example`; the essentials:
+The gate has two listeners:
+
+| Listener | Routes | Who may reach it |
+|---|---|---|
+| `PORT` = 3200 | `/mcp`, `/sse`, `/approve`, `/healthz` | the internet (via the proxy) |
+| `GATE_INTERNAL_PORT` = 3201 | `/token`, `/ui`, `/healthz`, `/approve`, `/debug/*` | LAN/VPN only |
+
+`/token` and `/ui` **do not exist** on 3200 — asking for them there is a plain
+404 — so a mis-scoped proxy cannot accidentally publish them.
+
+### Option A — the gate authenticates (recommended)
+
+Set `RAUTHY_TOKEN_URL`, `RAUTHY_INTROSPECT_URL`, `RAUTHY_CLIENT_ID`,
+`RAUTHY_CLIENT_SECRET`. The proxy only has to route and rate-limit:
 
 ```nginx
 server {
     listen 443 ssl;
     server_name gate.example.com;
 
-    set $gate http://warden-gate:3200;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    set $gate_public    http://warden-gate:3200;
+    set $gate_internal  http://warden-gate:3201;
 
-    location = /healthz { allow 10.0.0.0/8; deny all; proxy_pass $gate; }
-    location /ui       { allow 10.0.0.0/8; deny all; proxy_pass $gate; }
-    location = /approve{ proxy_pass $gate; }
+    # Token minting: LAN/VPN only, never the internet.
+    location = /token {
+        allow 127.0.0.1; allow 10.0.0.0/8; allow 172.16.0.0/12;
+        allow 100.64.0.0/10; allow fd00::/8;
+        deny all;
+        proxy_pass $gate_internal/token$is_args$args;
+    }
+
+    location /ui {
+        allow 127.0.0.1; allow 10.0.0.0/8; allow 172.16.0.0/12;
+        allow 100.64.0.0/10; allow fd00::/8;
+        deny all;
+        proxy_pass $gate_internal;
+    }
+
+    location = /approve { proxy_pass $gate_public; }
+
     location /mcp {
-        auth_request /_idp;          # your bearer/JWT/cookie check
-        proxy_pass $gate;
-        proxy_set_header Authorization "";
+        proxy_pass $gate_public;   # the gate introspects the bearer token
         proxy_buffering off;
         proxy_read_timeout 300s;
     }
 }
 ```
 
-Two things matter: strip the inbound `Authorization` header before proxying (the
-gate does not consume it), and leave `proxy_buffering off` so streamed MCP frames
-are not held.
+Keep the inbound `Authorization` header: the gate needs it. Clients fetch a
+token from `https://…/token` (or from the LAN container network) and send
+`Authorization: Bearer <token>` to `/mcp`.
+
+### Option B — the edge authenticates
+
+Without the `RAUTHY_*` values the gate answers `auth.mode = "edge"` in
+`/healthz` and accepts every request that reaches it. Then the proxy must do the
+work (`auth_request` against your IdP), and you should strip the `Authorization`
+header before proxying — the gate does not consume it.
+
+Leave `proxy_buffering off` in either option so streamed MCP frames are not held.
 
 ## 5. First run checklist
 

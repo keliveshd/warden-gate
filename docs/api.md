@@ -132,24 +132,28 @@ Create a login directly in the collection (write path, no approval needed).
 
 ## Error shape
 
-Tool failures use the MCP convention: `content[0].text` carries the JSON payload
-and `isError` is `true`.
-
-## Error shape
-
 Tool failures use the MCP convention: the payload sits in `content[0].text` and
 `isError` is `true`; a successful call also fills `structuredContent`.
 
 ## Owner console (not MCP)
 
-| Route | Auth | Purpose |
-|---|---|---|
-| `GET /ui` | HTTP Basic (`UI_USER`/`UI_PASS`) | Pending requests, history, decision buttons, signed links |
-| `GET /ui/approve?id=&mode=` | HTTP Basic | Query-string actions: `once`, `clone`, `deny` |
-| `GET /approve?id=&mode=&exp=&sig=` | signed link | Same decisions from a notification; `mode=ask` renders a confirm page |
-| `GET /healthz` | none | `{status, session, collection, collection_id, pending, requests, upstream}` |
-| `GET /debug/sync` | Basic + `GATE_DEBUG=1` | Sync dump for debugging (LAN only) |
-| `GET /debug/delete?id=` | Basic + `GATE_DEBUG=1` | Maintenance delete; never expose this |
+Two listeners: `PORT` (public) and `GATE_INTERNAL_PORT` (LAN/VPN only, `0`
+disables it). Routes marked **internal** do not exist on the public listener.
+
+| Route | Listener | Auth | Purpose |
+|---|---|---|---|
+| `POST /mcp`, `POST /sse` | public | Bearer (introspected) or edge | MCP endpoint |
+| `GET /approve?id=&mode=&exp=&sig=` | both | signed link | Decisions from a notification; `mode=ask` renders a confirm page |
+| `GET /healthz` | both | none | `{status, session, collection, collection_id, pending, requests, upstream, listeners, auth}` |
+| `GET /token[?refresh=1]` | internal | LAN/VPN + optional `X-Gate-Token` | Mints a `client_credentials` token; cached and refreshed at 80 % of its lifetime |
+| `GET /ui` | internal | HTTP Basic (`UI_USER`/`UI_PASS`) | Pending requests, history, decision buttons, signed links |
+| `GET /ui/approve?id=&mode=` | internal | HTTP Basic | Query-string actions: `once`, `clone`, `deny` |
+| `GET /debug/sync` | internal | Basic + `GATE_DEBUG=1` | Sync dump for debugging |
+| `GET /debug/delete?id=` | internal | Basic + `GATE_DEBUG=1` | Maintenance delete; never expose this |
+
+`GET /token` returns `{"access_token", "token_type", "expires_in",
+"expires_at_unix"}`; the same JSON is embedded in `healthz.auth.service_token` so
+an operator can confirm the cache without calling it.
 
 The signature is `HMAC_SHA256(APPROVE_SECRET, "<rid>|<mode>|<exp>")` in hex. An
 expired signature returns `403`, a second decision on the same request `409`, and
