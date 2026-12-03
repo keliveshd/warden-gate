@@ -135,22 +135,34 @@ Create a login directly in the collection (write path, no approval needed).
 Tool failures use the MCP convention: `content[0].text` carries the JSON payload
 and `isError` is `true`.
 
-## Typed-argument helpers
+## Error shape
 
-| Helper | Returns | Purpose |
-|---|---|---|
-| `vault_search` | `results[]` | Name-level discovery inside the collection. |
-| `vault_get` | `password`, `uris` | Credential retrieval, collection-first. |
-| `vault_request_status` | `status` | Poll without touching secrets. |
-| `vault_redeem` | `password` | One-shot retrieval after a human decision. |
+Tool failures use the MCP convention: the payload sits in `content[0].text` and
+`isError` is `true`; a successful call also fills `structuredContent`.
 
 ## Owner console (not MCP)
 
 | Route | Auth | Purpose |
 |---|---|---|
-| `GET /ui` | HTTP Basic | Pending requests, history, decision buttons, *Enable notifications*. |
-| `POST /ui/approve` | HTTP Basic | `id=<rid>&mode=once\|clone\|deny`. |
-| `GET /approve` | signed link | Same decisions, from a notification. `mode=ask` renders a confirm page. |
-| `GET /healthz` | none | `{status, org, collection, push:{vapid,subs}, ntfy}`. |
-| `POST /push/subscribe` · `/push/unsubscribe` · `/push/test` | HTTP Basic | Web Push subscription lifecycle. |
-| `GET /sw.js`, `/manifest.webmanifest`, `/icon.svg` | none | PWA assets. |
+| `GET /ui` | HTTP Basic (`UI_USER`/`UI_PASS`) | Pending requests, history, decision buttons, signed links |
+| `GET /ui/approve?id=&mode=` | HTTP Basic | Query-string actions: `once`, `clone`, `deny` |
+| `GET /approve?id=&mode=&exp=&sig=` | signed link | Same decisions from a notification; `mode=ask` renders a confirm page |
+| `GET /healthz` | none | `{status, session, collection, collection_id, pending, requests, upstream}` |
+| `GET /debug/sync` | Basic + `GATE_DEBUG=1` | Sync dump for debugging (LAN only) |
+| `GET /debug/delete?id=` | Basic + `GATE_DEBUG=1` | Maintenance delete; never expose this |
+
+The signature is `HMAC_SHA256(APPROVE_SECRET, "<rid>|<mode>|<exp>")` in hex. An
+expired signature returns `403`, a second decision on the same request `409`, and
+a redeemed one-shot grant `409` with `status: used`.
+
+## Status values
+
+| Status | Meaning |
+|---|---|
+| `pending` | waiting for the owner |
+| `approved_once` | grant issued, redeemable until `expires_at` |
+| `used` | one-shot grant already spent |
+| `cloned` | item copied into the collection; later gets hit the collection path |
+| `denied` | owner refused |
+| `expired` | TTL passed before a decision |
+| `clone_failed` | copy attempted but the vault rejected it (see logs) |

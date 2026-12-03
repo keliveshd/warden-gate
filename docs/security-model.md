@@ -2,27 +2,30 @@
 
 ## Assets
 
-| Asset | Where it lives | Exposure if the broker is compromised |
+| Asset | Where it lives | Exposure if the gate is compromised |
 |---|---|---|
-| Collection credentials | Vaultwarden (encrypted at rest, decrypted by warden-mcp) | Everything in that one collection. The personal vault stays behind the approval gate. |
+| Collection credentials | Vaultwarden (encrypted at rest, decrypted in-process by the gate) | Everything in that one collection. The personal vault stays behind the approval gate. |
 | Approval HMAC key | `APPROVE_SECRET` env | Ability to mint approval links — but only for *existing* pending request ids. |
-| Push subscription keys | `push_subs` table | Ability to send notifications to the owner's devices. |
-| Request metadata | `requests` table | Item names and reasons, never plaintext secrets. |
+| Master password | `BW_PASSWORD` env (container only) | Rewrites the vault. Keep it out of your shell history and out of the repo. |
+| Request metadata | `requests.jsonl` ledger | Item ids, names and reasons — never plaintext secrets. |
 
-The broker never persists a secret: `vault_redeem` fetches from the upstream on
-demand and returns it over the MCP response.
+The gate never persists a secret: decrypted values live in the response that
+returns them and nowhere else. Only `requests.jsonl` is written, and it stores ids
+and names.
 
 ## Trust boundaries
 
 1. **Agent ↔ broker** — authenticated by whatever terminates TLS in front of
-   `/mcp` (bearer token, client certificate, VPN). The broker trusts that layer and
+   `/mcp` (bearer token, client certificate, VPN). The gate trusts that layer and
    scopes access by collection id only.
-2. **broker ↔ upstream** — plain HTTP on a private docker network. Do not publish
-   `3005` to a host interface; the broker addresses `warden-mcp:3005` directly.
-3. **Owner ↔ broker** — `/ui`, `/push/*` must be reachable only from a trusted
+2. **gate ↔ Vaultwarden** — the API key plus the master password, over whatever
+   scheme `BW_HOST` uses. Keep `BW_HOST` on a private network, or give it an
+   internal TLS name; `GATE_TLS_INSECURE=1` exists for lab installs only.
+3. **Owner ↔ gate** — `/ui` and `/healthz` must be reachable only from a trusted
    network. `/approve` is deliberately internet-reachable: the signature *is* the
    credential.
-4. **broker ↔ ntfy** — plain HTTP to a service you host yourself.
+4. **Ledger ↔ container** — `/data/requests.jsonl` is the only writable state. It
+   holds no secrets, so a volume backup is safe to keep.
 
 ## Approval link design
 
@@ -49,8 +52,8 @@ audit row that records what was granted.
 - [ ] `3005` not published on the host; only the internal docker network.
 - [ ] `UI_PASS` and `APPROVE_SECRET` are long random strings; `.env` is `chmod 600`.
 - [ ] VAPID private key generated locally, never committed.
-- [ ] ntfy topic is long and random; enable access control if exposed.
-- [ ] Rate-limit `/approve` (the broker's signature check is cheap, but log noise is not).
+- [ ] Rotate `APPROVE_SECRET` on a schedule; old links die with it.
+- [ ] Rate-limit `/approve` (the gate's signature check is cheap, but log noise is not).
 - [ ] Back up `broker.db` if the audit trail matters; it contains metadata only.
 
 ## Threats considered
@@ -62,12 +65,12 @@ audit row that records what was granted.
 | Replayed notification | 409 after the first decision. |
 | Link leaked from a notification preview | 10-minute TTL, single use, audited. |
 | Stolen `broker.db` | Metadata only — no secrets, no session tokens. |
-| ntfy header injection / encoding bugs | Titles and action labels are fixed ASCII; item names travel in the body. |
+| Header injection in notification channels (legacy channel only) | Titles and action labels are fixed ASCII; item names travel in the body. |
 | Push endpoint hijack | `aes128gcm` + VAPID; 404/410 subscriptions are pruned automatically. |
 
 ## Out of scope
 
-- Protecting against a compromised `warden-mcp` or Vaultwarden host — at that point
+- Protecting against a compromised Vaultwarden host — at that point
   the secrets are already readable.
 - Multi-tenant isolation (one broker serves one owner and one collection).
 - Device attestation for the PWA.

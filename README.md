@@ -4,160 +4,131 @@
 
 **A human-in-the-loop approval gateway for AI agents that need passwords.**
 
-`warden-gate` is a small MCP server that sits in front of
-[warden-mcp](https://github.com/icoretech/warden-mcp) and a
-[Vaultwarden](https://github.com/dani-garcia/vaultwarden)/Bitwarden vault.
+`warden-gate` is a single-binary MCP server that sits in front of a
+[Vaultwarden](https://github.com/dani-garcia/vaultwarden) (or Bitwarden) vault
+and speaks the Bitwarden HTTP API directly. No `bw` CLI, no Node, no upstream
+MCP server to babysit.
 
 Agents never see the whole vault. They see **one organization collection**. When
 an agent asks for an item that only exists in the owner's personal vault, the
-broker does not hand it over — it files an **approval request** and pings the
-owner on their phone. The owner picks one of:
+gate does not hand it over — it files an **approval request**. The owner picks:
 
-- **use once** — a short-lived, single-use grant (default 10 min) that the agent
-  redeems exactly one time;
-- **clone into the collection** — the item is copied into the shared collection,
+- **use once** — a short-lived, single-use grant (default 10 min) the agent
+  redeems exactly once;
+- **clone into the collection** — the login is copied into the shared collection,
   after which the agent finds it automatically and never asks again;
 - **deny**.
 
-Requests are delivered through **Web Push** to an installable PWA (iPhone and
-desktop) with a **self-hosted ntfy** fallback, and every approve/deny action is a
-short-lived **HMAC-signed link** — no login state ever travels in a notification.
+Decisions arrive as **HMAC-signed links** (`/approve?id=…&mode=…&exp=…&sig=…`),
+so no login state ever travels inside a notification.
 
 ```
-         ┌────────────┐   MCP    ┌──────────────┐  MCP   ┌──────────────┐
- agent ──►      │ warden-gate │ ──────► │  warden-mcp  │ ─────►│ Vaultwarden  │
-         │  (this repo) │         │  (upstream)  │        │   (bw API)   │
-         └──────┬───────┘         └──────────────┘        └──────────────┘
-                │  approval request
-                ├──────────────► Web Push (PWA)  ── owner taps a button
-                └──────────────► ntfy topic      ── owner taps a button
-                                       │
-                              signed /approve link ──► broker decides
+        ┌───────────┐   MCP/JSON   ┌──────────────────────┐   HTTPS   ┌──────────────┐
+agent ─►│ warden-gate│ ───────────► │ Rust: crypto + client │ ────────► │  Vaultwarden │
+        │            │              │  (this repo, 1 proc)  │           │  (bw API)    │
+        └─────┬──────┘              └──────────────────────┘           └──────────────┘
+              │ approval request
+              ├────────► signed /approve link (or /ui console)
+              └────────► one-shot grant → vault_redeem
 ```
 
-## Why not just expose the vault MCP directly?
+## Why gate the vault at all?
 
 Because "give the agent my password manager" is not an acceptable blast radius.
-The official Bitwarden MCP server is stdio-only and explicitly documented as
-never to be exposed on a network; a general-purpose vault MCP exposes search,
-create, move and delete over the entire account. `warden-gate` narrows that to:
+The official Bitwarden MCP server is stdio-only and documented as never to be
+exposed on a network; a general-purpose vault MCP exposes search, create, move
+and delete across the entire account. `warden-gate` narrows that to:
 
 - **one collection** as the agent's visible universe (`vault_search`, `vault_get`);
-- **no silent access** to anything else — personal items require an owner decision;
-- **no delete primitives** — the MCP surface is six tools, none of which destroy data;
-- **auditable grants** — every request, decision and redemption is a row in SQLite.
+- **no silent access** to anything else — personal items need an owner decision;
+- **no delete primitives** — six tools, none of which destroy data;
+- **auditable grants** — every request, decision and redemption is a line in an
+  append-only ledger.
 
-## Features
+## Tools
 
-- MCP over Streamable HTTP (stateless JSON), works with any MCP client that can
-  send a bearer token.
-- Six tools: `vault_search`, `vault_get`, `vault_request`, `vault_request_status`,
-  `vault_redeem`, `vault_store`.
-- One-time grants and clone-into-collection grants, with a state machine that
-  refuses replays.
-- Web Push (VAPID) to an installable PWA, plus ntfy as a second channel.
-- Signed approval links: `HMAC_SHA256(APPROVE_SECRET, "rid|mode|exp")`, single use,
-  refused after the first decision (HTTP 409).
-- Zero external services at runtime: SQLite for state, plain HTTP to the upstream
-  MCP, VAPID keys you generate yourself.
-- Ships with a Dockerfile, a compose file, an nginx snippet and smoke tests.
+| Tool | What it does |
+| --- | --- |
+| `vault_search` | list names/usernames in the collection (never secrets) |
+| `vault_get` | return credentials from the collection, or file a request |
+| `vault_request` | explicitly ask the owner to share a personal login |
+| `vault_request_status` | poll one request |
+| `vault_redeem` | collect the secret of an approved one-shot grant |
+| `vault_store` | create a new login inside the collection |
+
+## How it works
+
+The server logs in once at startup with a **personal API key**
+(`client_credentials`, so 2FA never blocks a headless container), derives the
+master key from the master password *locally*, unwraps the organization key, and
+keeps both in memory. Item fields are decrypted on demand with AES-256-CBC +
+HMAC-SHA256; nothing is cached to disk except the approval ledger
+(`requests.jsonl`).
+
+Implementation notes that cost real debugging time, kept here on purpose:
+
+- `POST /api/ciphers` requires `encryptedFor` to be the **calling account uuid**
+  (Vaultwarden answers `Invalid user cipher` otherwise);
+- Vaultwarden ignores `collectionIds` on create for org ciphers, so membership is
+  attached straight after with `POST /api/ciphers/{id}/collections_v2`;
+- an API key login still needs the master password to decrypt `Key` — the API key
+  replaces the 2FA step, not the key derivation.
+
+See [`docs/rust-server.md`](docs/rust-server.md) for the variable reference and
+the crypto table.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/keliveshd/warden-gate.git
 cd warden-gate
-cp .env.example .env          # fill in ORG_ID / COLLECTION_ID / UI_PASS ...
-python3 broker/gen-vapid.py >> .env
+cp .env.example .env      # BW_HOST, BW_EMAIL, BW_PASSWORD, BW_CLIENTID/SECRET,
+                          # ORG_ID, COLLECTION_ID, UI_PASS, APPROVE_SECRET
 docker compose up -d --build
 curl -s localhost:3200/healthz
 ```
 
-You also need a running `warden-mcp` instance that the broker can reach
-(`UPSTREAM_URL`, default `http://warden-mcp:3005/sse`), and an nginx (or any
-reverse proxy) that terminates TLS and gates `/mcp` behind your identity
-provider. See [docs/deployment.md](docs/deployment.md).
+`/healthz` is unauthenticated but only reports collection metadata and whether a
+session is live. Put your own auth (mTLS, an IdP, a VPN) in front of `/mcp` — the
+gate assumes the edge authenticates callers, exactly like any other internal API.
 
-Minimal `.env`:
-
-```ini
-ORG_ID=00000000-0000-0000-0000-000000000000
-COLLECTION_ID=00000000-0000-0000-0000-000000000000
-UPSTREAM_URL=http://warden-mcp:3005/sse
-UI_USER=owner
-UI_PASS=change-me
-PUBLIC_BASE=https://broker.example.com
-APPROVE_SECRET=change-me-too
+```bash
+curl -s localhost:3200/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-## The approval flow
+## Build and test
 
-1. Agent calls `vault_get { "term": "prod-db" }`.
-2. Item found in the collection → returned immediately.
-3. Not found, but present in the personal vault → the broker creates a request
-   and returns `{ "status": "pending", "request_id": "…" }`, after pushing a
-   notification.
-4. Owner taps **use once** or **clone**, or opens `/ui` on the LAN.
-5. Agent polls `vault_request_status` and, once `approved_once`, calls
-   `vault_redeem` exactly once.
+```bash
+make build     # cargo build
+make test      # cargo test
+make image     # docker build (multi-stage, ~90 MB final image)
+```
 
-Grant states: `pending → approved_once → used` / `approved_clone` / `denied` /
-`expired` / `clone_failed`. Grants are bound to the request id, not the term, so
-a renamed item cannot inherit an old approval.
+The legacy Python implementation (FastAPI-style stdlib server with Web Push and
+ntfy) is preserved under [`legacy/python-broker/`](legacy/python-broker) as the
+reference for the approval semantics and its 27 tests; it needs
+`pip install -r legacy/python-broker/broker/requirements-dev.txt`.
 
-## Tools
+## Security model
 
-| Tool | Purpose |
-|---|---|
-| `vault_search` | Search only the configured collection. Returns names, never secrets. |
-| `vault_get` | Fetch an item by term. Collection hits return credentials; personal hits open a request. |
-| `vault_request` | Explicitly file an approval request for a term. |
-| `vault_request_status` | Poll a request (`pending`/`approved_once`/`used`/`denied`/…). |
-| `vault_redeem` | Exchange an `approved_once` grant for credentials. Single use. |
-| `vault_store` | Create an item directly in the collection (write path). |
+- One collection is exposed; everything else is invisible to the MCP surface.
+- Personal items are only released after an explicit owner decision.
+- One-shot grants expire (600 s default) and are burned on first redeem.
+- Signed links expire (900 s), are single-use, and fail closed on a bad HMAC.
+- No secret is written to disk; the ledger stores item ids and names, never
+  passwords.
+- `/ui` is Basic-auth + LAN-only by convention; `/mcp` should be behind your IdP.
+- No delete tools. Deleting is a human job in the web vault.
 
-Full request/response shapes: [docs/api.md](docs/api.md).
-
-## Notifications
-
-`/ui` is an installable PWA. On iPhone: open it in Safari, **Add to Home Screen**,
-then tap *Enable notifications* from the home-screen icon (iOS 16.4+). On
-desktop: install it from the address bar in Edge/Chrome.
-
-Optional second channel: `docker compose --profile notify up -d` starts a
-self-hosted ntfy; subscribe your phone to `NTFY_TOPIC`. Non-ASCII notification
-titles are not supported by ntfy's HTTP headers, so titles are fixed English and
-the item name travels in the body.
-
-## Languages
-
-Every user-facing string lives in [`broker/i18n.py`](broker/i18n.py); `app.py`
-holds none. Two locales ship, `zh` (default) and `en`, selected with
-`BROKER_LANG`. Agent-facing payloads — tool names, JSON keys, statuses — stay
-English in both, because they are the machine contract.
-
-Adding a locale is one dictionary in that file; missing keys fall back to
-English, and `tests/test_i18n.py` fails if the tables drift apart, if a
-placeholder is dropped from a translation, or if copy leaks back into `app.py`.
-
-## Security posture
-
-See [docs/security-model.md](docs/security-model.md) for the full threat model.
-Short version:
-
-- the broker assumes the network edge authenticates MCP callers (bearer token,
-  mTLS, VPN — your call) and enforces collection scoping itself;
-- `/ui` and `/push/*` must stay on a trusted network;
-- `/approve` is intentionally reachable from the internet because the signature
-  *is* the credential — 10-minute expiry, single use, replay returns 409;
-- the SQLite database stores request metadata only — never plaintext secrets;
-- rotating `APPROVE_SECRET` invalidates every outstanding approval link.
+Read [`docs/security-model.md`](docs/security-model.md) for the trust boundaries
+and the threat list.
 
 ## Status
 
-Pre-1.0. The MCP surface and the grant state machine are stable enough to run at
-home; APIs may still change between minor versions. See
-[CHANGELOG.md](CHANGELOG.md) and [docs/roadmap.md](docs/roadmap.md).
+`0.3.0` — the Rust server is the product; push notifications and the PWA from the
+Python era are on the [roadmap](docs/roadmap.md). Breaking changes are allowed
+until `1.0`.
 
 ## License
 

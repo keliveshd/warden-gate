@@ -24,11 +24,12 @@ curl -s localhost:3200/healthz | jq
 ## What a good change looks like
 
 - **One concern per PR.** Bug fix, feature, docs — separate.
-- **Tests for behaviour, not for coverage.** The valuable tests here are the state
-  machine and the signature checks; both are pure functions in `broker/app.py`.
+- **Tests for behaviour, not for coverage.** The valuable tests are the crypto
+  round-trips, the ledger state machine and the signature checks — all pure
+  functions, all covered by `cargo test` without a network.
 - **No new runtime dependencies** without a paragraph in the PR explaining why the
-  stdlib is not enough. `pywebpush` is the only heavy one, and it is optional at
-  runtime (push silently degrades).
+  existing set is not enough. The binary must keep building without a C toolchain
+  (that is why the TLS stack is `native-tls`, not `rustls`).
 - **No secrets in fixtures.** Use `00000000-0000-0000-0000-000000000001` style ids
   and `broker.example.com` style hosts. The CI greps for this.
 - **Error messages in English**, UI copy may be any language but keep it in the
@@ -36,12 +37,16 @@ curl -s localhost:3200/healthz | jq
 
 ## Coding rules
 
-- Python 3.11+, `from __future__ import annotations`, type hints on new functions.
-- `ruff check` and `ruff format` must pass (`broker/app.py` is excluded from lint
-  because it is a single-file server with long HTML templates).
+- Rust 2021, `cargo fmt` and `cargo clippy --all-targets -- -D warnings` must pass.
+- `cargo test` must pass offline; anything needing a vault belongs in a manual note,
+  not in the suite.
 - Handlers stay thin: parse → call a helper → render.
-- Anything that touches the upstream must be wrapped so that a network failure
-  becomes a tool error, never a 500 without a body.
+- Anything that touches the vault must be wrapped so that a network failure becomes
+  a tool error, never a 500 without a body.
+- `unsafe` is not used anywhere and PRs adding it will be asked to justify it.
+
+The historical Python implementation lives in `legacy/python-broker/` and is still
+linted and tested separately; behaviour changes belong in the Rust server.
 
 ## Commit messages
 

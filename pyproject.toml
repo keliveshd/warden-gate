@@ -1,17 +1,19 @@
 [project]
 name = "warden-gate"
-version = "0.1.0"
+version = "0.3.0"
 description = "Human-in-the-loop approval gateway for AI agents that need passwords"
 authors = [{ name = "warden-gate contributors" }]
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-dependencies = [
+
+# The gate itself is the Rust server in rust/; these are for the legacy
+# Python implementation kept under legacy/python-broker as a reference.
+[project.optional-dependencies]
+legacy = [
   "pywebpush>=2.0.0,<3",
   "cryptography>=42",
 ]
-
-[project.optional-dependencies]
 dev = [
   "pytest>=8",
   "ruff>=0.6",
@@ -24,7 +26,7 @@ Issues = "https://github.com/keliveshd/warden-gate/issues"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["broker/app.py"]
+extend-exclude = ["legacy/python-broker/broker/app.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
@@ -32,8 +34,8 @@ ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 # conftest must be imported before `app` (it injects the env at import time).
-"tests/*.py" = ["I001"]
+"legacy/python-broker/tests/*.py" = ["I001"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["legacy/python-broker/tests"]
 addopts = "-ra"

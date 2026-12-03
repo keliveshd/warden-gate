@@ -1,106 +1,101 @@
 # Deployment
 
-Reference topology: one host running Vaultwarden, `warden-mcp`, `warden-gate` and
-a reverse proxy (nginx + njs, Caddy, Traefik — any of them).
+Reference topology: one host running Vaultwarden and `warden-gate`, plus a
+reverse proxy (nginx + njs, Caddy, Traefik — any of them) that owns TLS and the
+caller authentication.
 
 ## 1. Prerequisites
 
-- Vaultwarden with an organization and one collection for the agent
-  (`AgentSecrets` in the reference setup). Note both UUIDs.
-- A working `warden-mcp` reachable by container name, already able to list the
-  organization's items.
-- A reverse proxy with TLS, and — recommended — an identity provider in front of
-  `/mcp`.
+- Vaultwarden with an organization and one collection for agents
+  (`AgentSecrets` in the reference setup) — note both UUIDs.
+- The owner account's **personal API key** (Web vault → Settings → Security →
+  Keys → API key): `BW_CLIENTID=user.<uuid>`, `BW_CLIENTSECRET=<64 chars>`.
+- Docker (or a Rust toolchain if you run the binary directly).
 
 ## 2. Configure
 
 ```bash
 cp .env.example .env
 chmod 600 .env
-python3 broker/gen-vapid.py >> .env       # VAPID pair for Web Push
 ```
 
-Fill in `ORG_ID`, `COLLECTION_ID`, `COLLECTION_LABEL`, `UI_USER`, `UI_PASS`,
-`APPROVE_SECRET`, `PUBLIC_BASE`, and `EDGE_NETWORK` (the docker network shared
-with `warden-mcp`).
+Fill in `BW_HOST`, `BW_EMAIL`, `BW_PASSWORD`, `BW_CLIENTID`, `BW_CLIENTSECRET`,
+`ORG_ID`, `COLLECTION_ID`, `UI_USER`, `UI_PASS`, `APPROVE_SECRET`, `PUBLIC_BASE`.
 
-`PUBLIC_BASE` must be the externally reachable origin — it is what the notification
-links point at.
+`PUBLIC_BASE` must be the externally reachable origin — the approval links are
+built from it. `APPROVE_SECRET` and `UI_PASS` should differ and both should be
+random (`openssl rand -hex 24`).
 
 ## 3. Run
 
 ```bash
 docker compose up -d --build
-docker compose --profile notify up -d     # optional ntfy
-curl -s localhost:3200/healthz | jq
+docker compose logs -f --tail=50
+curl -s localhost:3200/healthz
 ```
 
 ```json
-{ "status": "ok", "org": "…", "collection": "…",
-  "push": { "vapid": true, "subs": 0 }, "ntfy": false }
+{ "status": "ok", "session": true,
+  "collection": "AgentSecrets",
+  "collection_id": "…", "upstream": "http://10.0.0.10:21080" }
 ```
 
-## 4. Reverse proxy
+`session: true` means the API-key login succeeded and the org key is unwrapped.
+If it stays `false`, check the logs: `prelogin: kdf=0 iterations=600000` then
+`login ok` should appear at startup.
 
-See [`deploy/nginx/warden-gate.conf.snippet`](../deploy/nginx/warden-gate.conf.snippet).
+## 4. Put authentication in front of `/mcp`
 
-Key routing rules:
+The gate assumes the edge authenticates callers. The annotated reference lives in
+`deploy/nginx/warden-gate.conf.example`; the essentials:
 
-| Path | Exposure | Protection |
-|---|---|---|
-| `/mcp` | internet | IdP token (auth_request / forwardAuth) |
-| `/ui`, `/push/*`, `/healthz` | LAN / VPN only | `allow`/`deny` + Basic auth |
-| `/approve` | internet | HMAC signature, rate-limited |
-| `/sw.js`, `/manifest.webmanifest`, `/icon.svg` | internet | none (static) |
+```nginx
+server {
+    listen 443 ssl;
+    server_name gate.example.com;
 
-If your IdP can validate tokens at a sub-request endpoint, use `auth_request`
-(nginx) or `forwardAuth` (Traefik). With nginx + njs the reference implementation
-calls the introspection endpoint and returns `204`/`401`.
+    set $gate http://warden-gate:3200;
+    resolver 127.0.0.11 valid=10s ipv6=off;
 
-## 5. Install the PWA and enable push
+    location = /healthz { allow 10.0.0.0/8; deny all; proxy_pass $gate; }
+    location /ui       { allow 10.0.0.0/8; deny all; proxy_pass $gate; }
+    location = /approve{ proxy_pass $gate; }
+    location /mcp {
+        auth_request /_idp;          # your bearer/JWT/cookie check
+        proxy_pass $gate;
+        proxy_set_header Authorization "";
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}
+```
 
-1. Open `https://<PUBLIC_BASE>/ui` on the phone (Safari on iOS).
-2. *Share → Add to Home Screen*.
-3. Launch from the home-screen icon (iOS only allows push from an installed PWA).
-4. Tap **Enable notifications**, accept the permission, then **Send test**.
+Two things matter: strip the inbound `Authorization` header before proxying (the
+gate does not consume it), and leave `proxy_buffering off` so streamed MCP frames
+are not held.
 
-Desktop (Edge/Chrome): install from the address bar, then the same two buttons.
+## 5. First run checklist
 
-## 6. Verify end to end
+1. `curl -s localhost:3200/healthz` → `session: true`.
+2. Create a throwaway login in the collection with `vault_store`, read it back
+   with `vault_search` + `vault_get`, then delete it in the web vault.
+3. Trigger a personal-vault request, open `/ui` with `UI_USER`/`UI_PASS`, approve
+   **use once**, then `vault_redeem` and confirm the second redeem is refused.
+4. Approve **clone** for another item and confirm `vault_search` now finds it.
+5. Tail the ledger: `tail -f data/requests.jsonl` — ids and names only, no secrets.
+
+## Upgrade / rollback
+
+- Upgrade: `git pull && docker compose up -d --build`.
+- Rollback: `docker compose down && git checkout <tag> && docker compose up -d --build`;
+  the ledger volume is forward-compatible (one JSON object per line).
+- Reset the ledger: stop the container, truncate `requests.jsonl`, start again.
+
+## Running without Docker
 
 ```bash
-./scripts/e2e.sh            # needs curl + jq and a broker URL
-BROKER=https://broker.example.com TOKEN=… ./scripts/push-e2e.sh
+cd rust && cargo build --release
+./target/release/warden-gate    # reads the same environment variables
 ```
 
-The e2e script walks: search → miss → request → signed approve → redeem → clone,
-asserting the state transitions.
-
-## 7. Operations
-
-| Task | Command |
-|---|---|
-| Restart after editing `app.py` | `docker restart warden-gate` |
-| Rebuild after dependency change | `docker compose up -d --build warden-gate` |
-| Rotate approval links | change `APPROVE_SECRET`, restart |
-| Rotate push keys | regenerate VAPID, restart, re-subscribe every device |
-| Inspect state | `docker exec warden-gate python -c "import sqlite3;…"` or `/ui` history |
-| Prune old rows | `DELETE FROM requests WHERE created_at < strftime('%s','now') - 30*86400;` |
-
-Back up the `warden-gate-data` volume if the audit trail matters. It holds request
-metadata only.
-
-## 8. Upgrades
-
-Pin the image tag you deploy (`warden-gate:0.1.0`) and read
-[CHANGELOG.md](../CHANGELOG.md) before moving. The SQLite schema is created with
-`CREATE TABLE IF NOT EXISTS`; a migration is only needed when a column changes.
-
-## 9. Uninstall
-
-```bash
-docker compose down -v      # removes the state volume
-```
-
-Then delete the nginx vhost, revoke the IdP client, and (if you cloned items for
-testing) remove the test entries from the collection.
+The binary needs no runtime files and stores the ledger at `GATE_DB`.

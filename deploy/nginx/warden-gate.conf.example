@@ -1,0 +1,87 @@
+# Example nginx server block for warden-gate.
+#
+# Assumptions:
+#   * warden-gate listens on 3200 inside a docker network the proxy can reach;
+#   * an IdP (Rauthy, Keycloak, …) introspects bearer tokens via a small njs
+#     module, and `/_idp_auth` returns 204 for a valid token, 401 otherwise;
+#   * the zones `pub_all` / `pub_conn` are declared once in the http context:
+#         limit_req_zone  $binary_remote_addr zone=pub_all:10m  rate=30r/m;
+#         limit_conn_zone $binary_remote_addr zone=pub_conn:10m;
+#
+# Deliberate choices:
+#   * /mcp is the only authenticated-by-IdP route; the Authorization header is
+#     stripped before proxying because the gate does not consume it.
+#   * /ui and /healthz are LAN/VPN only: the console uses its own Basic auth.
+#   * /approve is internet-reachable on purpose — the signature is the credential.
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name gate.example.com;
+
+    ssl_certificate     /etc/ssl/fullchain.pem;
+    ssl_certificate_key /etc/ssl/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 4m;
+
+    # Resolve the container name per request so a restarted container gets a
+    # fresh IP without reloading nginx.
+    set $gate_upstream http://warden-gate:3200;
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    location /ui {
+        allow 127.0.0.1;
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 100.64.0.0/10;
+        allow fd00::/8;
+        deny all;
+        proxy_pass $gate_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location = /healthz {
+        allow 127.0.0.1;
+        allow 10.0.0.0/8;
+        allow 172.16.0.0/12;
+        allow 100.64.0.0/10;
+        allow fd00::/8;
+        deny all;
+        proxy_pass $gate_upstream;
+    }
+
+    # Signed, single-use, 15-minute links from the owner's phone.
+    location = /approve {
+        limit_req  zone=pub_all burst=10 nodelay;
+        limit_conn pub_conn 20;
+        proxy_pass $gate_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location = /_idp_auth {
+        internal;
+        js_content rauthy.auth;
+    }
+
+    location /mcp {
+        auth_request /_idp_auth;
+        limit_req  zone=pub_all burst=20 nodelay;
+        limit_conn pub_conn 20;
+        proxy_pass $gate_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Agent $http_x_agent;
+        proxy_set_header Authorization "";
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    location / {
+        return 404;
+    }
+}

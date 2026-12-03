@@ -4,6 +4,47 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-03
+
+Single binary. The Python broker and the upstream `warden-mcp` container are gone:
+one Rust process speaks Bitwarden's API, talks MCP directly, and keeps the same
+six tools.
+
+### Added
+
+- `rust/` — `warden-gate` crate: Bitwarden crypto (`PBKDF2`/`Argon2id` → HKDF →
+  AES-256-CBC with HMAC-SHA256, RSA-OAEP for org keys), API-key login, /sync
+  decryption, organization-cipher creation with the collections_v2 attachment.
+- MCP endpoint at `/mcp` (streamable HTTP) with `vault_search`, `vault_get`,
+  `vault_request`, `vault_request_status`, `vault_redeem`, `vault_store`.
+- Ledger at `/data/requests.jsonl` (append-only JSONL) replacing the SQLite table.
+- `/debug/sync` and `/debug/delete`, gated behind `GATE_DEBUG=1`.
+- Multi-stage `rust/Dockerfile` on `debian:bookworm-slim`; final image ~91 MB,
+  runs as uid 10001 with a `HEALTHCHECK`.
+- `cargo test` (crypto round-trip, key determinism, ledger state), `cargo fmt` and
+  `cargo clippy -D warnings` in CI, plus a container smoke test.
+
+### Changed
+
+- `compose.yaml` builds `./rust` and publishes only `127.0.0.1:3200`.
+- `Makefile` targets are `build`/`check`/`fmt`/`test`/`image`/`up`/`down`/`logs`,
+  with `test-legacy` for the old suite.
+- `docs/` rewritten for the single-process topology; `deployment.md` no longer
+  mentions `warden-mcp`.
+- `.github/workflows/ci.yml` now runs the Rust matrix on Linux, macOS and Windows
+  next to the preserved Python job.
+
+### Moved
+
+- The Python implementation, its tests and its compose file now live under
+  `legacy/python-broker/` — kept for reference, no longer deployed.
+
+### Fixed
+
+- Organization ciphers created through the API were invisible: Vaultwarden needs
+  `encryptedFor` set to the caller's user id, and the collection link must be
+  attached with `POST /api/ciphers/{id}/collections_v2`.
+
 ## [Unreleased]
 
 ### Added

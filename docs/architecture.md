@@ -1,70 +1,66 @@
 # Architecture
 
+## Shape
+
 ```
-┌──────────────┐   MCP/HTTP   ┌───────────────┐   MCP/HTTP   ┌──────────────┐
-│  AI agent    │ ───────────► │  warden-gate │ ───────────► │  warden-mcp  │
-│  (any client)│  Bearer tok  │  :3200        │  docker net  │  :3005       │
-└──────────────┘              └───┬───────┬───┘              └──────┬───────┘
-                                  │       │                          │
-                        SQLite    │       │ signed links       bw CLI │
-                     broker.db    │       │                          ▼
-                                  ▼       ▼                  ┌──────────────┐
-                          ┌──────────┐ ┌───────────────┐      │ Vaultwarden  │
-                          │ requests │ │ push / ntfy   │      │ (org + users)│
-                          │ push_subs│ │ PWA on phone  │      └──────────────┘
-                          └──────────┘ └───────────────┘
+            ┌──────────────────────────────────────────────┐
+  agent ───►│  HTTP  :3200                                 │
+            │  ├─ POST /mcp        JSON-RPC (MCP tools)    │
+            │  ├─ GET  /ui         owner console (Basic)   │
+            │  ├─ GET  /approve    signed decision link    │
+            │  ├─ GET  /healthz    liveness + collection   │
+            │  └─ GET  /debug/*    only when GATE_DEBUG=1  │
+            └───────┬──────────────────────────┬───────────┘
+                    │                          │
+        ┌───────────▼─────────┐     ┌──────────▼─────────┐
+        │ Bitwarden client    │     │ Approval ledger    │
+        │ (ureq + native-tls) │     │ requests.jsonl     │
+        │ crypto in-process   │     │ (append-only)      │
+        └───────────┬─────────┘     └────────────────────┘
+                    │ HTTPS/HTTP
+            ┌───────▼────────┐
+            │  Vaultwarden   │
+            │   /api/sync    │
+            │   /api/ciphers │
+            └────────────────┘
 ```
 
-## Components
+One process, one container, one volume. There is no second MCP hop: the same
+process owns the crypto, the collection filter, the state machine and the HTTP
+surface.
 
-| Piece | Responsibility |
-|---|---|
-| `broker/app.py` | HTTP server: MCP endpoint, owner console, approval links, push fan-out, SQLite state. Single file, stdlib + `pywebpush`. |
-| warden-mcp | Upstream MCP server that owns the Bitwarden CLI session and talks to Vaultwarden. |
-| Vaultwarden | Stores the organization (`AgentSecrets`) and the collection the agent may see. |
-| PWA (`/ui`) | Installable console; also the push receiver. |
-| ntfy | Optional second notification channel, self-hosted. |
-| nginx/Caddy | TLS termination, identity gating for `/mcp`, LAN gating for `/ui` and `/push/*`. |
+## Modules
+
+| File | Responsibility |
+| --- | --- |
+| `rust/src/crypto.rs` | KDF (PBKDF2 / Argon2id), HKDF stretching, `EncString` encode/decode, RSA-OAEP unwrap, AES-256-CBC + HMAC-SHA256 |
+| `rust/src/bw.rs` | Bitwarden REST client: prelogin, API-key login, sync, collection/personal lookup, create + collection attach, delete (maintenance) |
+| `rust/src/store.rs` | `Request` record + JSONL ledger with in-memory mirror |
+| `rust/src/mcp.rs` | tool schemas and dispatch |
+| `rust/src/main.rs` | config from env, axum routes, HMAC signing, Basic auth, decision handler |
 
 ## Request lifecycle
 
-1. `POST /mcp` → JSON-RPC `tools/call`.
-2. `vault_get` / `vault_request` runs `keychain_search_items` scoped to
-   `COLLECTION_ID` on the upstream.
-3. Collection hit → `keychain_get_item(id, reveal=true)` → credentials returned.
-4. Miss → the broker searches the personal vault (`personal_only_matches`), creates
-   a row in `requests`, sends push + ntfy with three signed links
-   (`once` / `clone` / `deny`).
-5. Owner taps a link → `GET /approve?rid&mode&exp&sig` → HMAC verified → `decide()`.
-6. `approved_once` → agent calls `vault_redeem` once → `used`.
-   `approved_clone` → `do_clone()` copies the item into the collection via
-   `keychain_create_login(organizationId, collectionIds)`.
+1. `vault_get(term)` → the collection is scanned first (`items_in_collection`).
+2. Hit → fields decrypted with the org key → returned immediately.
+3. Miss → the personal vault is scanned for a name/username match.
+4. Match → a `Request` row is written (`status=pending`, TTL 1 h) and the caller
+   gets `{status: pending, request_id, candidates}`.
+5. Owner opens a signed link (`mode=once|clone|deny`), or the `/ui` console.
+6. `once` → `status=approved_once`, TTL 10 min; `vault_redeem` flips it to `used`
+   and returns the secret exactly once. `clone` → the login is created in the
+   collection and `status=cloned`, so later `vault_get` hits step 2.
 
-## State machine
+State transitions are validated server-side; a second decision on the same
+request is refused with `409` rather than silently refreshing the grant.
 
-```
-pending ──once──► approved_once ──redeem──► used
-   │                  └── TTL expiry ──► expired
-   ├──clone──► approved_clone
-   │              └── upstream error ──► clone_failed
-   ├──deny───► denied
-   └── request TTL ──► pending (until expired on read)
-```
+## Why not the official Bitwarden MCP
 
-Transitions are guarded: only `pending` may be decided, so a replayed link gets
-HTTP 409 and a stale request cannot be re-approved into a longer window.
+- stdio only, documented as not to be networked;
+- session-token auth (needs an interactive `unlock`);
+- exposes delete/restore/Sends/organization administration — the blast radius we
+  are trying to remove.
 
-## Why a facade instead of direct vault access
-
-- Blast radius: the upstream exposes search/create/move/delete over the whole
-  account; the facade exposes six tools over one collection.
-- Policy: "personal items require an explicit human decision" cannot be expressed
-  as a token scope inside Vaultwarden.
-- Audit: every decision is a row, so "which agent received which secret, when" is
-  answerable without reading vault logs.
-
-## Scaling notes
-
-Single-process by design: SQLite + in-process push fan-out. For a household or a
-small team this is sufficient; a multi-instance deployment would need Postgres and
-a queue, which is out of scope before 1.0.
+`legacy/python-broker/` (the previous implementation) solved the same problem by
+proxying to a third-party MCP server; it remains the reference for the approval
+semantics and the Web Push path.

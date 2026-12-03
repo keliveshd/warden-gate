@@ -1,95 +1,110 @@
 # Troubleshooting
 
-Symptom → cause → fix. Everything here was hit in practice.
+Symptom → cause → fix. Everything here was hit in practice on a real install.
 
-## HTTP 400 `No valid session ID provided` from the upstream
+## `Unknown Scheme: cannot make HTTPS request because no TLS backend is configured`
 
-The MCP streamable-HTTP handshake is being skipped. The broker does it for you, but
-if you point `UPSTREAM_URL` at an MCP server yourself (curl, Postman), you must:
+The HTTP client was built without a TLS connector. The gate always installs one; if
+you are writing a test harness, add
+`native_tls::TlsConnector` and call `.tls_connector(...)` on the agent, or switch
+`BW_HOST` to `http://` on a private network.
 
-1. `POST` `initialize` and read the `mcp-session-id` response header;
-2. `POST` `notifications/initialized` with that header;
-3. send every `tools/call` with the same header.
+## Login fails with `{"error":"invalid_grant","error_description":"Two factor required."}`
+
+You are using the password grant. Accounts with 2FA must log in with the personal
+API key instead: `BW_CLIENTID=user.<uuid>` + `BW_CLIENTSECRET=<64 chars>` and
+`grant_type=client_credentials`. The master password is still required — it derives
+the key that decrypts the encrypted `Key` field from `/sync`.
+
+## `/healthz` shows `session: false`
+
+Login or key unwrap failed. The log should show either `login failed: …` or
+`unwrap org key: …`. Common causes: wrong API key, `ORG_ID` pointing at an
+organization the account is not a member of, or a master password typo (the API key
+logs in happily and only the decrypt step fails).
+
+## `POST /api/ciphers` returns 422 `missing field 'encryptedFor'`
+
+This Vaultwarden build validates the field. Send the **caller's user uuid** — not
+the organization id. The gate caches it from `profile.id` during sync.
+
+## A new organization item never shows up in the collection
+
+Creating an org cipher does not attach it to a collection on every Vaultwarden
+branch. The gate follows the create with
+`POST /api/ciphers/<id>/collections_v2` and `{"collectionIds":["<collection>"]}`.
+If items stay invisible, check that call's status in the logs; a warning there is
+enough to explain an empty collection.
 
 ## `vault_get` returns `needs_approval` even though the item exists
 
 The item lives in the personal vault, not in the configured collection. That is the
-feature. Approve *clone into collection* once and it will be found automatically
-afterwards. Check the collection id — a typo makes every item look personal.
+feature. Approve *clone* once and later calls hit the collection path directly.
+Double-check `COLLECTION_ID` — a typo makes every item look personal.
 
-## Approval link says "链接无效或已过期"
+## `POST /ui/approve` returns 400
 
-- `APPROVE_SECRET` changed since the link was minted (rotation invalidates links);
-- the link is older than `APPROVE_TTL_SECONDS`;
-- the URL was truncated by a chat app — copy the whole `?rid=…&sig=…` query.
+The handler reads a query string, so the console uses `GET /ui/approve?id=…&mode=…`.
+Form bodies are ignored; use the links rendered in `/ui` or the signed `/approve`
+URL from a notification.
 
-## Approval returns HTTP 409
+## Approval link says the signature is invalid
 
-The request already left `pending`. Decisions are single-use by design; a fresh
-`vault_get` opens a new request if the item is still missing from the collection.
+- `APPROVE_SECRET` changed since the link was minted;
+- the link is older than `APPROVE_TTL_SECONDS` (15 minutes by default);
+- the URL was truncated by a chat client — copy the whole `?id=…&sig=…` query.
 
-## Push notifications never arrive
+## A decision returns 409
 
-Checklist, in order:
-
-1. `curl -s <broker>/healthz` → `push.vapid` must be `true`.
-2. `/ui` → *Enable notifications* must have produced a subscription;
-   `push.subs` increments to 1.
-3. iOS: the PWA must be **installed on the home screen** and opened from there.
-   Safari tabs cannot receive push on iOS 16.4–17.x.
-4. Desktop: the site must be served over HTTPS (localhost excepted).
-5. Server logs: `notify failed for <rid>: …` — usually `pywebpush` raising on an
-   expired subscription. The broker prunes 404/410 automatically.
-6. iOS Focus / notification summary can defer delivery; test with the phone unlocked.
-
-## ntfy notification shows `?` or fails with `'latin-1' codec can't encode`
-
-ntfy carries `Title` and `Actions` in HTTP headers, which are ASCII-only. Keep
-titles English and put the item name in the body. The broker already does this; a
-custom title with CJK characters will reproduce the error.
-
-## `docker compose up -d` did not pick up code changes
-
-A bind-mounted file is not a rebuild. `docker restart warden-gate` restarts the
-process; `docker compose up -d --build` rebuilds the image.
-
-## `/ui` returns 500 and the log says `Permission denied` on an auth file
-
-A reverse proxy reading an htpasswd/auth file needs read access for its worker user
-(`chmod 644`). Not applicable when the broker does the Basic auth itself.
+The request already left `pending`. Decisions are single-use by design, and a
+redeemed one-shot grant cannot be redeemed twice. A fresh `vault_get` opens a new
+request if the item is still missing from the collection.
 
 ## `nginx -t` fails with `no imports defined for "js_content"`
 
-With nginx njs you must import the module before using `js_content` in a location:
+Import the njs module before using `js_content`:
 
 ```nginx
-js_import rauthy from /etc/nginx/njs/rauthy_auth.js;
-js_content rauthy.introspect;
+load_module /usr/lib/nginx/modules/ngx_http_js_module.so;
+
+location = /_rauthy_auth {
+    internal;
+    js_import rauthy from /etc/nginx/njs/rauthy_auth.js;
+    js_content rauthy.auth;      # the export is named `auth`, not `introspect`
+}
 ```
 
-Also confirm the njs module itself is loaded:
-`load_module /usr/lib/nginx/modules/ngx_http_js_module.so;`
+A wrong export name is not caught by `nginx -t`; you only see `500` on `/mcp`.
 
-## Broker starts then exits with `KeyError: 'ORG_ID'`
+## `curl https://127.0.0.1:22443/healthz` fails with `TLS alert unrecognized name`
 
-`ORG_ID` and `COLLECTION_ID` are mandatory and read at import time. Compose passes
-them via `env_file: .env` — check the file exists next to `docker-compose.yaml` and
-that the keys are not commented out.
+You are hitting a name-based virtual host by IP, so SNI is a dotted quad. Either
+use the hostname or pin it:
 
-## `vault_redeem` says `not redeemable`
+```bash
+curl --resolve gate.example.com:22443:127.0.0.1 https://gate.example.com:22443/healthz
+```
 
-The grant is not `approved_once`: it may be `used` (already redeemed), `expired`
-(10-minute window passed), or still `pending`. Poll `vault_request_status` first.
+## A `sed` edit of the vhost silently did nothing
 
-## Clone fails with an upstream error
+Shell expansion ate the `$variable`. Write the whole server block from a file
+instead of patching it with an inline `sed`/`-Command` one-liner, and verify with
+`grep` afterwards — `nginx -s reload` prints `RELOADED` even when the file never
+changed.
 
-`clone_failed` means `keychain_create_login` rejected the payload — most often a
-missing `organizationId`/`collectionIds` on the upstream side, or an item whose
-name already exists inside the collection. The request row keeps the error state so
-you can retry from `/ui` with a new request.
+## `docker compose up -d` did not pick up code changes
+
+A bind-mounted file is not a rebuild. `docker compose restart` restarts the process;
+`docker compose up -d --build` rebuilds the image.
+
+## `/ui` returns 401 with the right password
+
+`UI_PASS` is read at startup — restart the container after editing `.env`. If a
+reverse proxy terminates Basic auth in front of the gate, the gate still checks its
+own pair, so pass the credentials through or disable one of the two layers.
 
 ## Everything 429s after a burst of exploratory requests
 
-Do not probe unknown paths on an IdP or a vault. If you are behind a WAF or an IdP
-with a suspicious-request blacklist, a burst can lock the source IP for hours. Test
-one documented endpoint at a time.
+Do not probe unknown paths on an IdP or a vault. Behind a suspicious-request
+blacklist, a burst can lock the source IP for hours (Vaultwarden's own limiter and
+IdP blacklists both behave this way). Test one documented endpoint at a time.
