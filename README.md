@@ -1,5 +1,7 @@
 # warden-gate
 
+**English** | [简体中文](README.zh-CN.md)
+
 **A human-in-the-loop approval gateway for AI agents that need passwords.**
 
 `warden-gate` is a small MCP server that sits in front of
@@ -63,7 +65,7 @@ create, move and delete over the entire account. `warden-gate` narrows that to:
 ## Quick start
 
 ```bash
-git clone https://github.com/<you>/warden-gate.git
+git clone https://github.com/keliveshd/warden-gate.git
 cd warden-gate
 cp .env.example .env          # fill in ORG_ID / COLLECTION_ID / UI_PASS ...
 python3 broker/gen-vapid.py >> .env
