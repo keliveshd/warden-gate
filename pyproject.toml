@@ -1,0 +1,34 @@
+[project]
+name = "vault-broker"
+version = "0.1.0"
+description = "Human-in-the-loop approval gateway for AI agents that need passwords"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+  "pywebpush>=2.0.0,<3",
+  "cryptography>=42",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "ruff>=0.6",
+]
+
+[project.urls]
+Homepage = "https://github.com/<you>/vault-broker"
+Issues = "https://github.com/<you>/vault-broker/issues"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["broker/app.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] — 2026-12-03
+
+First public extraction of the broker that had been running against a
+Vaultwarden + warden-mcp pair.
+
+### Added
+
+- MCP facade over warden-mcp with six tools: `vault_search`, `vault_get`,
+  `vault_request`, `vault_request_status`, `vault_redeem`, `vault_store`.
+- Collection-scoped visibility: personal-vault items never return without an
+  owner decision.
+- Approval state machine: `pending → approved_once → used`,
+  `approved_clone`, `denied`, `expired`, `clone_failed`.
+- Signed approval links — `HMAC_SHA256(APPROVE_SECRET, "rid|mode|exp")`,
+  10-minute default TTL, single use, replay answered with HTTP 409.
+- Owner console at `/ui` with Basic auth, pending queue and history.
+- Web Push (VAPID) delivery to an installable PWA, including an iOS-specific
+  "open from the home screen" flow.
+- ntfy as an optional second channel (`--profile notify`).
+- `/healthz` reporting collection id plus push/ntfy readiness.
+- Dockerfile (`python:3.11-slim`, wheels for `cryptography`), compose file with an
+  external `edge` network, nginx snippet with auth_request wiring.
+- 16 unit tests covering signing, decisions, expiry and the HTTP surface.
+
+### Known limitations
+
+- Single process, SQLite only.
+- The collection label shown to agents is hardcoded.
+- No per-agent identity: `requests.agent` is client-supplied.
+- `/approve` trusts the signature alone; add rate limiting at the edge.

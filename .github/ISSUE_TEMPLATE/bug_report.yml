@@ -1,0 +1,50 @@
+name: Bug report
+description: Something behaved differently than documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not paste real passwords, tokens or vault item names.
+        For security issues use the private advisory flow described in SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Observed vs expected behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: curl commands, `/ui` steps, or the MCP tool call and its argument JSON.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      placeholder: 0.1.0 or a commit sha
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, docker version, how the broker is deployed, which IdP fronts /mcp.
+      placeholder: |
+        Host: Debian 12, docker 27
+        Upstream: warden-mcp 0.2.81
+        Proxy: nginx 1.27 with njs
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `docker compose logs vault-broker` around the failure, and `/healthz`.
+      render: shell
+    validations:
+      required: false

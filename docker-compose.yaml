@@ -1,0 +1,57 @@
+# vault-broker — approval gateway in front of warden-mcp + Vaultwarden.
+#
+#   docker compose up -d --build              # broker only
+#   docker compose --profile notify up -d     # + self-hosted ntfy
+#
+# The broker must share a docker network with the upstream MCP server so that
+# UPSTREAM_URL can be resolved by container name.
+
+services:
+  vault-broker:
+    build: ./broker
+    image: vault-broker:local
+    container_name: vault-broker
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Bind to loopback when a reverse proxy on the same host terminates TLS.
+      - "${BROKER_BIND:-127.0.0.1:3200}:3200"
+    volumes:
+      - vault-broker-data:/data
+    networks:
+      - default
+      - edge
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:3200/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: vault-broker-ntfy
+    profiles: ["notify"]
+    restart: unless-stopped
+    command: ["serve"]
+    environment:
+      NTFY_BASE_URL: ${NTFY_PUBLIC_URL:-http://localhost:2586}
+      NTFY_CACHE_FILE: /var/cache/ntfy/cache.db
+      NTFY_AUTH_FILE: /var/cache/ntfy/user.db
+      NTFY_BEHIND_PROXY: "true"
+    volumes:
+      - ntfy-cache:/var/cache/ntfy
+    ports:
+      - "${NTFY_BIND:-127.0.0.1:2586}:80"
+
+volumes:
+  vault-broker-data:
+  ntfy-cache:
+
+networks:
+  # Network shared with warden-mcp / the reverse proxy. Override with
+  # EDGE_NETWORK=<your docker network> in .env.
+  edge:
+    external: true
+    name: ${EDGE_NETWORK:-edge}
