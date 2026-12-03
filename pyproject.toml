@@ -30,6 +30,10 @@ extend-exclude = ["broker/app.py"]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
 
+[tool.ruff.lint.per-file-ignores]
+# conftest must be imported before `app` (it injects the env at import time).
+"tests/*.py" = ["I001"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
