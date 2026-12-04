@@ -92,7 +92,9 @@ jobs:
       # logs (start -> bind).
       - name: "Smoke: start container"
         run: |
-          docker run -d --name gate -p 3200:3200 \
+          # Host networking on purpose: the runner's userland proxy has been
+          # flaky for this image, and we want to test the binary, not dockerd.
+          docker run -d --name gate --network host \
             -e BW_HOST=http://127.0.0.1:1 \
             -e BW_EMAIL=ci@example.com \
             -e BW_PASSWORD=ci \
@@ -112,7 +114,12 @@ jobs:
             if curl -fsS http://127.0.0.1:3200/healthz; then ok=1; break; fi
             sleep 1
           done
-          test "${ok:-0}" = "1"
+          if [ "${ok:-0}" != "1" ]; then
+            echo "healthz never answered; container state:"
+            docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}}' gate || true
+            docker logs gate 2>&1 | tail -40 || true
+            exit 1
+          fi
 
       - name: "Smoke: dump logs"
         if: always()

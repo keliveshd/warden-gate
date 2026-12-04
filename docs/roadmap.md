@@ -18,17 +18,24 @@ _(0.2 shipped a configurable `COLLECTION_LABEL`.)_
 - [ ] Optional second approver (two-person rule) for high-value items.
 - [ ] Deny-list of item names the agent may never request.
 
-## 0.4 — notifications
+## 0.4 — notifications (shipped)
 
-- [ ] Home Assistant / Telegram / Matrix channels behind one `notify()` interface.
+`src/push.rs` implements Web Push (RFC 8291 `aes128gcm` + ES256 VAPID) in-tree,
+the console installs as a PWA, and `GATE_TOKEN` covers deployments that have no
+identity provider.
+
+- [x] Web Push approvals with per-request signing.
+- [x] Console PWA (`/sw.js`, `/manifest.webmanifest`, `/ui/push.js`).
+- [x] Shared-token auth mode (`/healthz` reports `idp` / `token` / `open`).
 - [ ] Rich push with the item's URL favicon.
+- [ ] Home Assistant / Telegram / Matrix channels behind one `notify()` interface.
 - [ ] Windows toast helper for desktop-only setups.
 
 ## Later
 
 - [ ] Postgres backend for multi-instance deployments.
-- [ ] Rust `token-agent` companion (periodic credential refresh against an IdP) —
-      prototyped, not part of this repo yet.
+- [ ] `token-agent` companion (periodic credential refresh against an IdP) —
+      prototyped as a separate crate, not part of this repo yet.
 - [ ] Helm chart.
 
 ## Explicitly out of scope
