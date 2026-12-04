@@ -324,6 +324,16 @@ fn verify(st: &AppState, id: &str, mode: &str, exp: u64, sig: &str) -> bool {
 }
 
 async fn healthz(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    healthz_json(&st, true)
+}
+
+/// Same report without the cached service token: the public listener may be
+/// reachable by every agent host, and that token is a full credential.
+async fn healthz_public(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
+    healthz_json(&st, false)
+}
+
+fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
     let session = {
         let c = st.client.lock().expect("client lock");
         c.session.is_some()
@@ -333,7 +343,10 @@ async fn healthz(State(st): State<std::sync::Arc<AppState>>) -> Json<Value> {
             "mode": "idp",
             "token_url": o.token_url,
             "introspect_url": o.introspect_url,
-            "service_token": o.service_token().ok().map(|t| t.json()),
+            "service_token": o
+                .service_token()
+                .ok()
+                .map(|t| if include_token { t.json() } else { json!({ "cached": true }) }),
         }),
         None if !st.cfg.gate_token.is_empty() => json!({
             "mode": "token",
@@ -951,7 +964,7 @@ fn public_router(st: Arc<AppState>) -> Router {
         .route("/sse", post(mcp_endpoint))
         .route_layer(middleware::from_fn_with_state(st.clone(), require_bearer))
         .route("/approve", get(approve))
-        .route("/healthz", get(healthz))
+        .route("/healthz", get(healthz_public))
         .route("/sw.js", get(sw_js))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon.svg", get(icon))
