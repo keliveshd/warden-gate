@@ -104,7 +104,8 @@ curl -s localhost:3200/healthz | jq
   "requests": 0,
   "listeners": { "public": 3200, "internal": 3201 },
   "auth": { "mode": "open", "note": "no bearer enforcement: the edge owns auth" },
-  "push": { "enabled": false, "subs": 0 }
+  "push": { "enabled": false, "subs": 0 },
+  "ntfy": { "enabled": false, "topic": "" }
 }
 ```
 
@@ -233,9 +234,28 @@ request — it still sits in `/ui`.
 Encryption is implemented in-tree (RFC 8291 `aes128gcm` + ES256 VAPID), so the image
 carries no OpenSSL bindings and the push service only ever sees ciphertext.
 
+**ntfy** — the channel that works with **no VPN at all**. The gate publishes to an ntfy
+topic; your phone's ntfy app receives it over cellular, and tapping opens the signed
+link. Nothing inbound has to be reachable and no account is involved:
+
+```bash
+NTFY_URL=https://ntfy.sh          # or your own ntfy server
+NTFY_TOPIC=warden-gate-<random>   # treat this as the credential
+NTFY_TOKEN=                       # only for token-protected topics
+```
+
+Notifications carry the item name plus three buttons (Use once / Clone / Deny) that are
+plain signed URLs — the same `/approve` links as everything else, so a tapped button is
+a decision, not a login.
+
 **Signed link** — anything that can carry a URL works: a chat message, an ntfy topic,
 a webhook. The link is valid for 15 minutes and dies after one use; a bad signature is
 `403`, a replay is `409`.
+
+> Reaching the gate from outside: `/approve` and the PWA files are already internet
+> reachable on the public listener (the signature is the credential). If your phone is
+> often off the VPN, publish them and let the **ntfy** channel do the waking — that path
+> needs neither Netbird nor an open console.
 
 ## Choosing an auth mode
 
@@ -318,6 +338,7 @@ docker compose down                             # stop (state lives in the volum
 | `vault_store` → `Invalid user cipher` | `encryptedFor` not the account uuid (older builds); upgrade |
 | stored item invisible to `vault_search` | collection membership missing — the gate attaches it with `collections_v2`, check the log line |
 | push never arrives | PWA not installed as an app (iOS), or `VAPID_PRIVATE_KEY` empty |
+| ntfy never arrives | `NTFY_TOPIC` empty, phone not subscribed to that exact topic, or the topic was rotated |
 | container exits 139 immediately | duplicate route registration from a bad merge; upgrade, and check `docker logs` for `Overlapping method route` |
 | `/ui` 404 on 3200 | by design — the console lives on the internal port |
 

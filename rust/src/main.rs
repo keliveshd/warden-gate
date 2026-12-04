@@ -3,6 +3,7 @@
 mod bw;
 mod crypto;
 mod mcp;
+mod ntfy;
 mod oauth;
 mod push;
 mod store;
@@ -63,6 +64,8 @@ pub struct Config {
     pub vapid_subject: String,
     pub push_ttl: u32,
     pub push_path: String,
+    /// ntfy channel; empty `NTFY_TOPIC` disables it.
+    pub ntfy: ntfy::Ntfy,
 }
 
 impl Config {
@@ -98,6 +101,12 @@ impl Config {
             vapid_subject: env("VAPID_SUBJECT", "mailto:admin@example.com"),
             push_ttl: env("PUSH_TTL_SECONDS", "300").parse().unwrap_or(300),
             push_path: env("PUSH_SUBS_FILE", "/data/push_subs.jsonl"),
+            ntfy: ntfy::Ntfy::new(
+                env("NTFY_URL", "https://ntfy.sh"),
+                env("NTFY_TOPIC", ""),
+                env("NTFY_TOKEN", ""),
+                env("GATE_TLS_INSECURE", "") == "1",
+            ),
             debug: env("GATE_DEBUG", "") == "1",
         }
     }
@@ -109,6 +118,7 @@ pub struct AppState {
     pub store: Store,
     pub oauth: Option<oauth::Oauth>,
     pub push: push::Pusher,
+    pub ntfy: ntfy::Ntfy,
     user_id: Mutex<String>,
 }
 
@@ -149,10 +159,12 @@ impl AppState {
             }
         };
         let pusher = push::Pusher::open(&cfg.push_path, vapid, cfg.push_ttl);
+        let ntfy_channel = cfg.ntfy.clone();
         Self {
             cfg,
             client: Mutex::new(client),
             push: pusher,
+            ntfy: ntfy_channel,
             store,
             oauth,
             user_id: Mutex::new(String::new()),
@@ -205,28 +217,51 @@ impl AppState {
     /// Fan a new pending request out to every registered device. The send
     /// runs on a detached thread so a slow push service never delays MCP.
     fn notify(&self, req: &Request) {
-        if !self.push.enabled() {
-            return;
-        }
         let who = if req.agent.is_empty() {
             "an agent".to_string()
         } else {
             req.agent.clone()
         };
-        let payload = json!({
-            "title": "warden-gate",
-            "body": format!("{who} wants {}", req.item_name),
-            "request_id": req.id,
-            "url": format!("{}/approve?id={}&mode=ask", self.cfg.public_base, req.id),
-        });
-        let pusher = self.push.clone();
-        std::thread::spawn(move || {
-            let (sent, dropped, errors) = pusher.broadcast(&payload);
-            eprintln!(
-                "push: sent={sent} dropped={dropped} errors={}",
-                errors.join("; ")
-            );
-        });
+        let base = self.cfg.public_base.clone();
+        let link = |mode: &str| format!("{base}/approve?id={}&mode={mode}", req.id);
+        // Web Push: delivered by the browser's push service, so a phone keeps
+        // receiving these long after it dropped off the VPN.
+        if self.push.enabled() {
+            let payload = json!({
+                "title": "warden-gate",
+                "body": format!("{who} wants {}", req.item_name),
+                "request_id": req.id,
+                "url": link("ask"),
+            });
+            let pusher = self.push.clone();
+            std::thread::spawn(move || {
+                let (sent, dropped, errors) = pusher.broadcast(&payload);
+                eprintln!(
+                    "push: sent={sent} dropped={dropped} errors={}",
+                    errors.join("; ")
+                );
+            });
+        }
+        // ntfy: works with no VPN at all — the phone talks to a public ntfy
+        // server and approval opens the signed, single-use /approve link.
+        if self.ntfy.enabled() {
+            let channel = self.ntfy.clone();
+            let item = req.item_name.clone();
+            let (ask, once, clone, deny) = (link("ask"), link("once"), link("clone"), link("deny"));
+            std::thread::spawn(move || {
+                channel.send(
+                    "warden-gate",
+                    &format!("{who} wants {item}"),
+                    &ask,
+                    "Use once",
+                    "Clone",
+                    "Deny",
+                    &once,
+                    &clone,
+                    &deny,
+                );
+            });
+        }
     }
 
     pub fn expire_if_needed(&self, id: &str) -> Option<Request> {
@@ -366,6 +401,7 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
         "listeners": { "public": st.cfg.port, "internal": st.cfg.internal_port },
         "auth": auth,
         "push": { "enabled": st.push.enabled(), "subs": st.push.count() },
+        "ntfy": { "enabled": st.ntfy.enabled(), "topic": st.ntfy.topic },
     }))
 }
 

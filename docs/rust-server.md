@@ -98,6 +98,9 @@ reverse proxy owns authentication. `/healthz` reports which mode is active.
 | `VAPID_SUBJECT` | `mailto:…` | contact in the VAPID JWT `sub` claim |
 | `PUSH_TTL_SECONDS` | `300` | how long the push service may hold an undelivered message |
 | `PUSH_SUBS_FILE` | `/data/push_subs.jsonl` | subscription store (append-only, prunes 404/410) |
+| `NTFY_URL` | `https://ntfy.sh` | ntfy server base; self-hosted works too |
+| `NTFY_TOPIC` | – | ntfy topic name; empty disables the channel |
+| `NTFY_TOKEN` | – | optional bearer token for `NTFY_TOKEN_AUTH` topics |
 
 ## Running it
 

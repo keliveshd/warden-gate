@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- **ntfy approval channel** (`NTFY_URL` / `NTFY_TOPIC` / `NTFY_TOKEN`). The gate
+  publishes each pending request to an ntfy topic; the phone receives it over
+  cellular with no VPN, and the notification's three buttons (Use once / Clone /
+  Deny) are the usual signed, single-use `/approve` links. This is the first
+  notification path that needs neither an installed PWA nor inbound
+  reachability of the console.
+- `/healthz` reports `ntfy: {enabled, topic}` next to `push`.
+
 ### Changed
 - README (both languages) rewritten as a usage guide: prerequisites table,
   10-minute quick start, client configuration for Claude Code / JSON-configured

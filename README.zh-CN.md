@@ -100,7 +100,8 @@ curl -s localhost:3200/healthz | jq
   "requests": 0,
   "listeners": { "public": 3200, "internal": 3201 },
   "auth": { "mode": "open", "note": "no bearer enforcement: the edge owns auth" },
-  "push": { "enabled": false, "subs": 0 }
+  "push": { "enabled": false, "subs": 0 },
+  "ntfy": { "enabled": false, "topic": "" }
 }
 ```
 
@@ -222,8 +223,17 @@ docker compose exec warden-gate warden-gate --gen-vapid
 加密在进程内实现（RFC 8291 `aes128gcm` + ES256 VAPID），镜像因此不带 OpenSSL 绑定，
 推送服务只能看到密文。
 
-**签名链接** —— 任何能带 URL 的通道都行：聊天消息、ntfy 主题、webhook。链接 15 分钟
-有效、用过即废；签名不对是 `403`，重放是 `409`。
+**ntfy** —— 唯一**完全不需要 VPN** 的通道。闸门把请求发到 ntfy 主题，手机上的 ntfy App
+走蜂窝网络收到，点开就是签名链接。不需要任何入站可达，也不需要账号：
+
+```bash
+NTFY_URL=https://ntfy.sh          # 或自建 ntfy
+NTFY_TOPIC=warden-gate-<随机串>    # 把它当作凭据看待
+NTFY_TOKEN=                       # 仅当主题开了 token 保护
+```
+
+通知里带条目名和三个按钮（用一次 / 克隆 / 拒绝），本质都是签名 URL —— 和其他通道
+同一套 `/approve` 链接，所以点按钮是"做决定"，不是"登录"。
 
 ## 选择鉴权模式
 
