@@ -49,8 +49,27 @@ def git(*args: str, binary: bool = False):
     return out if binary else out.decode().strip()
 
 
-def local_hash(path: str) -> str:
-    return git("hash-object", path)
+BINARY_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".zip", ".gz", ".woff", ".woff2", ".pdf",
+)
+
+
+def normalized(path: str, raw: bytes) -> bytes:
+    """Match what git stores: text files are committed with LF endings."""
+    if path.endswith(BINARY_SUFFIXES) or b"\x00" in raw:
+        return raw
+    return raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def blob_hash(data: bytes) -> str:
+    out = subprocess.run(
+        ["git", "hash-object", "--stdin"],
+        cwd=ROOT,
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return out.stdout.decode().strip()
 
 
 head = call("GET", f"/git/ref/heads/{BRANCH}")["object"]["sha"]
@@ -68,12 +87,12 @@ for path in tracked:
     full = os.path.join(ROOT, path)
     if not os.path.exists(full):
         continue
-    sha = local_hash(path)
+    with open(full, "rb") as fh:
+        raw = normalized(path, fh.read())
+    sha = blob_hash(raw)
     remote = remote_files.get(path)
     if remote and remote["sha"] == sha:
         continue
-    with open(full, "rb") as fh:
-        raw = fh.read()
     blob = call("POST", "/git/blobs", {"content": base64.b64encode(raw).decode(), "encoding": "base64"})
     mode = "100755" if os.access(full, os.X_OK) and not path.endswith((".md", ".yml", ".toml")) else "100644"
     entries.append({"path": path, "mode": mode, "type": "blob", "sha": blob["sha"]})
