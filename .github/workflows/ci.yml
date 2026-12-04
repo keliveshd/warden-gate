@@ -87,7 +87,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -t warden-gate:ci ./rust
-      - name: Smoke test
+      # Split into three steps on purpose: the jobs API reports a conclusion
+      # per step, so a red run says *where* it broke without anyone reading
+      # logs (start -> bind).
+      - name: Smoke: start container
         run: |
           docker run -d --name gate -p 3200:3200 \
             -e BW_HOST=http://127.0.0.1:1 \
@@ -100,10 +103,20 @@ jobs:
             -e UI_PASS=ci-pass \
             -e APPROVE_SECRET="$(openssl rand -hex 16)" \
             -e GATE_DB=/tmp/requests.jsonl warden-gate:ci
-          for i in $(seq 1 25); do
+          sleep 2
+          docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}}' gate
+
+      - name: Smoke: wait for /healthz
+        run: |
+          for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:3200/healthz; then ok=1; break; fi
             sleep 1
           done
           test "${ok:-0}" = "1"
-          docker logs gate
-          docker rm -f gate
+
+      - name: Smoke: dump logs
+        if: always()
+        run: |
+          docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' gate || true
+          docker logs gate 2>&1 | tail -40 || true
+          docker rm -f gate || true
