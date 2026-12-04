@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1] — 2026-12-04
+
+### Fixed
+- Single-listener mode (`GATE_INTERNAL_PORT=0`) panicked on startup with
+  `Overlapping method route`: `/healthz`, `/approve` and the PWA files were
+  registered on both the public and the internal router, and the two routers are
+  merged when only one port is used. The shared paths are now registered once,
+  and the split/merged choice is explicit in `public_router` / `internal_router`.
+
 ## [0.4.0] — 2026-12-03
 
 ### Added
@@ -14,12 +23,27 @@
   listener. `/healthz` reports `idp`, `token` or `open`.
 - `PUSH_SUBS_FILE`, `PUSH_TTL_SECONDS`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`,
   `GATE_TOKEN` configuration, documented in `.env.example`.
+- **Two listeners.** `PORT` serves the MCP endpoint (and the signed approval
+  link); `GATE_INTERNAL_PORT` carries `/token`, `/ui` and `/healthz`. On the
+  public listener `/token` and `/ui` do not exist at all, so a mis-scoped proxy
+  cannot leak them.
+- **`GET /token`** mints a client-credentials token from the IdP and caches it,
+  refreshing once **80 %** of its lifetime is gone so a caller never receives a
+  token that expires mid-request. `?refresh=1` forces a new one;
+  `X-Gate-Token` optionally guards the endpoint with a shared secret.
+- **Bearer enforcement in-process.** With `RAUTHY_TOKEN_URL` and
+  `RAUTHY_INTROSPECT_URL` set, `/mcp` and `/sse` verify the bearer token by
+  introspection (60 s verdict cache, fail-closed 503 when the IdP is down) and
+  the edge no longer has to do it.
+- `healthz` now reports `listeners` and an `auth` block (mode, URLs, cached
+  service token) so a deployment can be verified with one request.
+- The approval console moved to the internal listener; nginx only has to
+  restrict `/token` and `/ui` to LAN/VPN instead of the whole port.
 
 ### Changed
 - `/token` answers `404` on the public listener in every mode; it is a LAN-only
   route by design.
 - Startup log prints the resolved auth mode instead of only "edge".
-
 
 All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
@@ -65,30 +89,6 @@ six tools.
 - Organization ciphers created through the API were invisible: Vaultwarden needs
   `encryptedFor` set to the caller's user id, and the collection link must be
   attached with `POST /api/ciphers/{id}/collections_v2`.
-
-## [0.4.0] — 2026-12-03
-
-### Added
-
-- **Two listeners.** `PORT` serves the MCP endpoint (and the signed approval
-  link); `GATE_INTERNAL_PORT` carries `/token`, `/ui` and `/healthz`. On the
-  public listener `/token` and `/ui` do not exist at all, so a mis-scoped proxy
-  cannot leak them.
-- **`GET /token`** mints a client-credentials token from the IdP and caches it,
-  refreshing once **80 %** of its lifetime is gone so a caller never receives a
-  token that expires mid-request. `?refresh=1` forces a new one;
-  `X-Gate-Token` optionally guards the endpoint with a shared secret.
-- **Bearer enforcement in-process.** With `RAUTHY_TOKEN_URL` and
-  `RAUTHY_INTROSPECT_URL` set, `/mcp` and `/sse` verify the bearer token by
-  introspection (60 s verdict cache, fail-closed 503 when the IdP is down) and
-  the edge no longer has to do it.
-- `healthz` now reports `listeners` and an `auth` block (mode, URLs, cached
-  service token) so a deployment can be verified with one request.
-
-### Changed
-
-- The approval console moved to the internal listener; nginx only has to
-  restrict `/token` and `/ui` to LAN/VPN instead of the whole port.
 
 ## [Unreleased]
 

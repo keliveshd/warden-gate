@@ -108,3 +108,21 @@ own pair, so pass the credentials through or disable one of the two layers.
 Do not probe unknown paths on an IdP or a vault. Behind a suspicious-request
 blacklist, a burst can lock the source IP for hours (Vaultwarden's own limiter and
 IdP blacklists both behave this way). Test one documented endpoint at a time.
+
+## The container exits with code 139 right after start
+
+`docker logs` ends with:
+
+```
+Overlapping method route. Handler for `GET /manifest.webmanifest` already exists
+thread 'main' panicked at axum-0.7.9/src/routing/path_router.rs:70
+```
+
+With `GATE_INTERNAL_PORT=0` both surfaces are merged into one router, so every
+path may only be registered once. Before 0.4.1 `/healthz`, `/approve` and the PWA
+files were registered on both, which panicked at startup — and because the
+release profile uses `panic = "abort"`, the container died with 139 instead of a
+readable backtrace.
+
+If you touch the routers, keep `internal_router(st, standalone)` with
+`standalone = false` whenever the two are merged.
