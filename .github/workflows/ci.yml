@@ -90,7 +90,7 @@ jobs:
       # Split into three steps on purpose: the jobs API reports a conclusion
       # per step, so a red run says *where* it broke without anyone reading
       # logs (start -> bind).
-      - name: Smoke: start container
+      - name: "Smoke: start container"
         run: |
           docker run -d --name gate -p 3200:3200 \
             -e BW_HOST=http://127.0.0.1:1 \
@@ -106,7 +106,7 @@ jobs:
           sleep 2
           docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}}' gate
 
-      - name: Smoke: wait for /healthz
+      - name: "Smoke: wait for /healthz"
         run: |
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:3200/healthz; then ok=1; break; fi
@@ -114,9 +114,10 @@ jobs:
           done
           test "${ok:-0}" = "1"
 
-      - name: Smoke: dump logs
+      - name: "Smoke: dump logs"
         if: always()
         run: |
           docker inspect --format 'state={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' gate || true
           docker logs gate 2>&1 | tail -40 || true
           docker rm -f gate || true
+
