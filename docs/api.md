@@ -153,7 +153,9 @@ disables it). Routes marked **internal** do not exist on the public listener.
 
 `GET /token` returns `{"access_token", "token_type", "expires_in",
 "expires_at_unix"}`; the same JSON is embedded in `healthz.auth.service_token` so
-an operator can confirm the cache without calling it.
+an operator can confirm the cache without calling it. That is true only on the
+internal listener: the public `/healthz` reports `{"cached": true}`, because the
+token is a full credential and the public port is reachable by every agent host.
 
 The signature is `HMAC_SHA256(APPROVE_SECRET, "<rid>|<mode>|<exp>")` in hex. An
 expired signature returns `403`, a second decision on the same request `409`, and
