@@ -104,7 +104,7 @@ impl Ntfy {
             "topic": self.topic,
             "title": title,
             "message": body,
-            "priority": "high",
+            "priority": 4,
             "tags": ["🔑"],
             "click": click,
             "actions": [

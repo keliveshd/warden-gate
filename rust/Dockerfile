@@ -1,11 +1,18 @@
-# Build stage: plain Debian + OpenSSL dev headers keeps native-tls happy
-# without dragging in a musl toolchain.
+# Build stage. The official rust image is buildpack-deps based, so pkg-config,
+# gcc and the OpenSSL 3 headers native-tls needs are already there — no apt step,
+# which also keeps `docker build` from pulling Debian mirrors on slow networks.
 FROM rust:1-bookworm AS build
 
+# Optional crates.io mirror for slow or filtered networks, e.g.
+#   docker compose build --build-arg CARGO_MIRROR=https://rsproxy.cn/index/
+# Left empty the build uses crates.io directly.
+ARG CARGO_MIRROR=""
+
 WORKDIR /src
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN if [ -n "$CARGO_MIRROR" ]; then \
+      printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n[net]\nretry = 5\n' \
+        "$CARGO_MIRROR" > "$CARGO_HOME/config.toml"; \
+    fi
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

@@ -112,6 +112,16 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
+If crates.io is slow or filtered where you build, point the builder at a mirror
+instead of waiting for the sparse index to time out:
+
+```bash
+docker compose build --build-arg CARGO_MIRROR=https://rsproxy.cn/index/
+docker compose up -d
+```
+
+The argument is empty by default, so normal builds still use crates.io.
+
 The Compose file publishes both listeners on loopback only
 (`127.0.0.1:3200`, `127.0.0.1:3201`) and keeps state in the `warden-gate-data` volume.
 Behind a reverse proxy that is exactly what you want: the proxy reaches
