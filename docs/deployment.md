@@ -43,7 +43,7 @@ curl -s localhost:3200/healthz
   "collection": "AgentSecrets",
   "collection_id": "…", "upstream": "http://10.0.0.10:21080",
   "listeners": { "public": 3200, "internal": 3201 },
-  "auth": { "mode": "bearer", "token_url": "…", "introspect_url": "…",
+  "auth": { "mode": "idp", "token_url": "…", "introspect_url": "…",
             "service_token": { "expires_in": 71320 } } }
 ```
 
@@ -108,7 +108,7 @@ token from `https://…/token` (or from the LAN container network) and send
 
 ### Option B — the edge authenticates
 
-Without the `RAUTHY_*` values the gate answers `auth.mode = "edge"` in
+Without the `RAUTHY_*` values the gate answers `auth.mode = "open"` in
 `/healthz` and accepts every request that reaches it. Then the proxy must do the
 work (`auth_request` against your IdP), and you should strip the `Authorization`
 header before proxying — the gate does not consume it.
@@ -144,7 +144,7 @@ The binary needs no runtime files and stores the ledger at `GATE_DB`.
 ## Approval push
 
 ```bash
-docker compose run --rm warden-gate /usr/local/bin/warden-gate --gen-vapid
+docker compose run --rm --no-deps warden-gate --gen-vapid
 # or, locally: cargo run -- --gen-vapid
 ```
 

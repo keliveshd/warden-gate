@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- README (both languages) rewritten as a usage guide: prerequisites table,
+  10-minute quick start, client configuration for Claude Code / JSON-configured
+  clients / Cherry Studio / raw curl, a full request→approve→redeem walkthrough
+  with real payloads, per-tool parameter and return shapes, operations
+  (rotation, backup, health), and a symptom→cause troubleshooting table.
+- `docs/rust-server.md` caught up with 0.4.x: complete configuration tables
+  (gate, authentication, push, vault), the real startup log lines, the state
+  files on disk, and the journal of Bitwarden/axum pitfalls.
+- `docs/deployment.md`: corrected the `/healthz` sample (`auth.mode` is `idp`,
+  not `bearer`), `open` instead of `edge` for the proxy-authenticates mode, and
+  `--gen-vapid` via `docker compose run --rm --no-deps warden-gate`.
+
 ## [0.4.1] — 2026-12-04
 
 ### Fixed
