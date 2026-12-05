@@ -1302,8 +1302,11 @@ fn qr_svg(text: &str) -> Response {
             let svg = code
                 .render::<qrcode::render::svg::Color>()
                 .min_dimensions(240, 240)
-                .dark_color(qrcode::render::svg::Color("#e6e8ee"))
-                .light_color(qrcode::render::svg::Color("#0f1115"))
+                // Always dark-on-light: inverted QR codes are rejected by a
+                // number of phone scanners (and print badly). The page keeps
+                // its dark theme by putting this on a white tile instead.
+                .dark_color(qrcode::render::svg::Color("#000000"))
+                .light_color(qrcode::render::svg::Color("#ffffff"))
                 .build();
             (
                 StatusCode::OK,
