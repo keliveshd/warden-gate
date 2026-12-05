@@ -14,6 +14,13 @@
   notification path that needs neither an installed PWA nor inbound
   reachability of the console.
 ### Changed
+- **The IdP binding is now plain OIDC.** Set `OIDC_ISSUER` and the gate reads
+  `<issuer>/.well-known/openid-configuration`, so Keycloak, Authentik, Zitadel,
+  Kanidm, Auth0, Entra and Rauthy all work with the same three variables; the two
+  `OIDC_*` endpoint variables remain for providers without discovery. `RAUTHY_*`
+  is still accepted as a fallback so an existing `.env` keeps working. A failed
+  discovery now reports `auth.mode = "broken"` and answers 503 on `/mcp` instead
+  of degrading to no auth.
 - Approval notifications now carry **why** the agent is asking, not just which item:
   Web Push bodies read `mcp wants prod-db — 迁移前的一致性校验`, ntfy puts the reason on a
   second line, and the phone's `/approve` page prints it under the status. Reasons are
