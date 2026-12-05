@@ -10,6 +10,8 @@ members = []
 for rel in ["Cargo.toml", "Cargo.lock", "Dockerfile", ".dockerignore"]:
     members.append(rust / rel)
 members += sorted((rust / "src").glob("*.rs"))
+# The console assets are include_str!-ed, so they must ship with the source.
+members += sorted((rust / "static").glob("*"))
 
 with tarfile.open(out, "w:gz") as tar:
     for m in members:

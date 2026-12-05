@@ -16,6 +16,7 @@ RUN if [ -n "$CARGO_MIRROR" ]; then \
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY static ./static
 RUN cargo build --release
 
 FROM debian:bookworm-slim
