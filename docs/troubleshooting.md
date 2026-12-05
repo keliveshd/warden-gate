@@ -67,22 +67,22 @@ Import the njs module before using `js_content`:
 ```nginx
 load_module /usr/lib/nginx/modules/ngx_http_js_module.so;
 
-location = /_rauthy_auth {
+location = /_the IdP_auth {
     internal;
-    js_import rauthy from /etc/nginx/njs/rauthy_auth.js;
-    js_content rauthy.auth;      # the export is named `auth`, not `introspect`
+    js_import the IdP from /etc/nginx/njs/the IdP_auth.js;
+    js_content the IdP.auth;      # the export is named `auth`, not `introspect`
 }
 ```
 
 A wrong export name is not caught by `nginx -t`; you only see `500` on `/mcp`.
 
-## `curl https://127.0.0.1:22443/healthz` fails with `TLS alert unrecognized name`
+## `curl https://127.0.0.1:443/healthz` fails with `TLS alert unrecognized name`
 
 You are hitting a name-based virtual host by IP, so SNI is a dotted quad. Either
 use the hostname or pin it:
 
 ```bash
-curl --resolve gate.example.com:22443:127.0.0.1 https://gate.example.com:22443/healthz
+curl --resolve gate.example.com:443:127.0.0.1 https://gate.example.com:443/healthz
 ```
 
 ## A `sed` edit of the vhost silently did nothing

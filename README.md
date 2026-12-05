@@ -297,13 +297,20 @@ The gate decides by what you configure, and `/healthz` reports the result:
 
 | Mode | Trigger | Who authenticates `/mcp` |
 | --- | --- | --- |
-| `idp` | `RAUTHY_TOKEN_URL` + `RAUTHY_INTROSPECT_URL` | the IdP, by introspection — verdict cached `AUTH_CACHE_SECONDS` (60 s), unknown token 401, IdP down 503 (fail-closed) |
+| `idp` | `OIDC_ISSUER` set (endpoints auto-discovered), or the two `OIDC_*` URLs pinned | the IdP, by introspection — verdict cached `AUTH_CACHE_SECONDS` (60 s), unknown token 401, IdP down 503 (fail-closed) |
 | `token` | `GATE_TOKEN` set, no IdP | the gate, comparing the bearer token to the shared secret |
 | `open` | neither | your reverse proxy — the gate trusts whoever reaches it |
 
 In `idp` mode the gate also mints and caches a service token, refreshing once **80 %**
 of the lifetime has elapsed, so a caller never gets a token that dies mid-request.
 `GET /token?refresh=1` forces a new one.
+
+**Any OIDC provider works.** With `OIDC_ISSUER` set, the gate reads
+`<issuer>/.well-known/openid-configuration` and takes the token and introspection
+endpoints from it, so Keycloak, Authentik, Zitadel, Kanidm, Auth0, Entra or Rauthy all
+configure the same way: a confidential client with the client-credentials grant. Nothing
+in the gate knows a provider by name. If discovery fails, `auth.mode` reports `broken`
+and `/mcp` answers 503 instead of dropping to no auth.
 
 **Two-container homelab, no OIDC provider:** set one long random `GATE_TOKEN`, hand the
 same value to every agent, and let them boot from `GET /token`. Same client flow, one

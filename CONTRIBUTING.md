@@ -31,7 +31,7 @@ curl -s localhost:3200/healthz | jq
   existing set is not enough. The binary must keep building without a C toolchain
   (that is why the TLS stack is `native-tls`, not `rustls`).
 - **No secrets in fixtures.** Use `00000000-0000-0000-0000-000000000001` style ids
-  and `broker.example.com` style hosts. The CI greps for this.
+  and `warden-gate.example.com` style hosts. The CI greps for this.
 - **Error messages in English**, UI copy may be any language but keep it in the
   templates rather than scattered through handlers.
 

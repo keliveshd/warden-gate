@@ -74,8 +74,8 @@
   refreshing once **80 %** of its lifetime is gone so a caller never receives a
   token that expires mid-request. `?refresh=1` forces a new one;
   `X-Gate-Token` optionally guards the endpoint with a shared secret.
-- **Bearer enforcement in-process.** With `RAUTHY_TOKEN_URL` and
-  `RAUTHY_INTROSPECT_URL` set, `/mcp` and `/sse` verify the bearer token by
+- **Bearer enforcement in-process.** With `OIDC_TOKEN_URL` and
+  `OIDC_INTROSPECT_URL` set, `/mcp` and `/sse` verify the bearer token by
   introspection (60 s verdict cache, fail-closed 503 when the IdP is down) and
   the edge no longer has to do it.
 - `healthz` now reports `listeners` and an `auth` block (mode, URLs, cached

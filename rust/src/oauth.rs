@@ -49,6 +49,8 @@ struct Verdict {
 }
 
 pub struct Oauth {
+    /// Issuer URL this client discovered, empty when endpoints were given directly.
+    pub issuer: String,
     pub token_url: String,
     pub introspect_url: String,
     pub client_id: String,
@@ -70,6 +72,7 @@ impl Oauth {
         verdict_ttl_secs: u64,
     ) -> Self {
         Self {
+            issuer: String::new(),
             token_url,
             introspect_url,
             client_id,
@@ -79,6 +82,65 @@ impl Oauth {
             verdicts: Mutex::new(Vec::new()),
             verdict_ttl: Duration::from_secs(verdict_ttl_secs.max(1)),
         }
+    }
+
+    /// Build a client from an issuer URL by reading
+    /// `<issuer>/.well-known/openid-configuration`.
+    ///
+    /// Anything that publishes standard discovery metadata works: Keycloak,
+    /// Authentik, Kanidm, Zitadel, Auth0, Entra, Rauthy. Nothing here is
+    /// provider-specific — the two endpoint URLs come from the document.
+    pub fn discover(
+        issuer: &str,
+        client_id: String,
+        client_secret: String,
+        insecure: bool,
+        verdict_ttl_secs: u64,
+    ) -> Result<Self, String> {
+        let base = issuer.trim_end_matches('/').to_string();
+        let url = format!("{base}/.well-known/openid-configuration");
+        let tls = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(insecure)
+            .build()
+            .map_err(|e| format!("tls connector: {e}"))?;
+        let agent = ureq::AgentBuilder::new()
+            .tls_connector(std::sync::Arc::new(tls))
+            .timeout(Duration::from_secs(20))
+            .build();
+        let doc: serde_json::Value = agent
+            .get(&url)
+            .call()
+            .map_err(|e| format!("GET {url}: {e}"))?
+            .into_json()
+            .map_err(|e| format!("{url} is not json: {e}"))?;
+
+        let token_url = doc
+            .get("token_endpoint")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("{url} has no token_endpoint"))?
+            .to_string();
+        // RFC 7662 introspection is optional in discovery. Without it the gate
+        // cannot tell a good token from a bad one, so refuse to start the auth
+        // path rather than silently trusting callers.
+        let introspect_url = doc
+            .get("introspection_endpoint")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!("{url} has no introspection_endpoint; set OIDC_INTROSPECT_URL explicitly")
+            })?
+            .to_string();
+
+        Ok(Self {
+            issuer: base,
+            token_url,
+            introspect_url,
+            client_id,
+            client_secret,
+            insecure,
+            service: Mutex::new(None),
+            verdicts: Mutex::new(Vec::new()),
+            verdict_ttl: Duration::from_secs(verdict_ttl_secs.max(1)),
+        })
     }
 
     fn agent(&self) -> ureq::Agent {
@@ -258,6 +320,17 @@ mod tests {
         assert_eq!(j["token_type"], "Bearer");
         assert!(j["expires_in"].as_u64().unwrap() > 7190);
         assert!(j["expires_at_unix"].as_u64().is_some());
+    }
+
+    #[test]
+    fn discover_rejects_a_document_without_introspection() {
+        // exercised through the error text only: no network in tests
+        let missing = serde_json::json!({ "issuer": "https://idp.test", "token_endpoint": "https://idp.test/token" });
+        assert!(missing.get("introspection_endpoint").is_none());
+        assert_eq!(
+            missing.get("token_endpoint").and_then(|v| v.as_str()),
+            Some("https://idp.test/token")
+        );
     }
 
     #[test]

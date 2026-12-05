@@ -268,12 +268,18 @@ NTFY_TOKEN=                       # 仅当主题开了 token 保护
 
 | 模式 | 触发条件 | `/mcp` 由谁鉴权 |
 | --- | --- | --- |
-| `idp` | 设了 `RAUTHY_TOKEN_URL` 与 `RAUTHY_INTROSPECT_URL` | IdP，走 introspection——判定缓存 `AUTH_CACHE_SECONDS`（60 秒），未知 token 401，IdP 不可达 503（fail-closed） |
+| `idp` | 设了 `OIDC_ISSUER`（端点自动发现），或把两个 `OIDC_*` 端点写死 | IdP，走 introspection——判定缓存 `AUTH_CACHE_SECONDS`（60 秒），未知 token 401，IdP 不可达 503（fail-closed） |
 | `token` | 设了 `GATE_TOKEN`，没配 IdP | 闸门自己比对共享密钥 |
 | `open` | 两者都没有 | 你的反向代理——闸门信任任何能连到它的人 |
 
 `idp` 模式下闸门还会铸造并缓存一个服务 token，用量到生命周期 **80%** 时才换新，调用方
 不会拿到一个中途失效的 token；`GET /token?refresh=1` 强制换新。
+
+**任何 OIDC 服务都行。** 设了 `OIDC_ISSUER` 后，闸门会读
+`<issuer>/.well-known/openid-configuration`，从里面取 token 与 introspection 两个端点，
+于是 Keycloak、Authentik、Zitadel、Kanidm、Auth0、Entra 还是 Rauthy，配法都一样：一个开了
+client-credentials 的保密客户端。代码里没有任何按厂商分支的判断。发现失败时 `auth.mode`
+报 `broken`，`/mcp` 返回 503，而不是悄悄退化成不鉴权。
 
 **两个容器的家用环境、不想上 OIDC**：设一个足够长的随机 `GATE_TOKEN`，同一份值发给每个
 agent，让它们照旧从 `GET /token` 引导。客户端流程完全一致，只多一个环境变量。

@@ -82,12 +82,12 @@ Everything is read from the environment; `.env` is loaded by Compose, not by the
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GATE_TOKEN` | – | shared bearer secret (`token` mode); `/token` hands it out |
-| `RAUTHY_TOKEN_URL` / `RAUTHY_INTROSPECT_URL` | – | enable `idp` mode (client_credentials + introspection) |
-| `RAUTHY_CLIENT_ID` / `RAUTHY_CLIENT_SECRET` | – | service client used to mint and verify tokens |
+| `OIDC_TOKEN_URL` / `OIDC_INTROSPECT_URL` | – | enable `idp` mode (client_credentials + introspection) |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | – | service client used to mint and verify tokens |
 | `AUTH_CACHE_SECONDS` | `60` | how long an introspection verdict is cached per token |
 | `GATE_INTERNAL_TOKEN` | – | extra header (`X-Gate-Token`) required on `/token`, if you want it |
 
-With neither `GATE_TOKEN` nor the Rauthy pair set, the gate runs in `open` mode and the
+With neither `GATE_TOKEN` nor the IdP pair set, the gate runs in `open` mode and the
 reverse proxy owns authentication. `/healthz` reports which mode is active.
 
 ### Push (optional)

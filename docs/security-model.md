@@ -25,7 +25,7 @@ There are two listeners, and the trust level differs:
 
 Token handling: the gate never stores bearer tokens, only a 60 s introspection
 verdict cache. The service token it mints for `/token` stays in memory and is
-refreshed at 80 % of its lifetime; rotating `RAUTHY_CLIENT_SECRET` invalidates
+refreshed at 80 % of its lifetime; rotating `OIDC_CLIENT_SECRET` invalidates
 it on the next mint.
 
 1. **Agent ↔ broker** — authenticated by whatever terminates TLS in front of
@@ -67,7 +67,7 @@ audit row that records what was granted.
 - [ ] VAPID private key generated locally, never committed.
 - [ ] Rotate `APPROVE_SECRET` on a schedule; old links die with it.
 - [ ] Rate-limit `/approve` (the gate's signature check is cheap, but log noise is not).
-- [ ] Back up `broker.db` if the audit trail matters; it contains metadata only.
+- [ ] Back up `requests.jsonl` if the audit trail matters; it contains metadata only.
 
 ## Threats considered
 
@@ -77,7 +77,7 @@ audit row that records what was granted.
 | Agent fabricates an approval | Signature requires `APPROVE_SECRET`; the agent never sees it. |
 | Replayed notification | 409 after the first decision. |
 | Link leaked from a notification preview | 10-minute TTL, single use, audited. |
-| Stolen `broker.db` | Metadata only — no secrets, no session tokens. |
+| Stolen `requests.jsonl` | Metadata only — no secrets, no session tokens. |
 | Header injection in notification channels (legacy channel only) | Titles and action labels are fixed ASCII; item names travel in the body. |
 | Push endpoint hijack | `aes128gcm` + VAPID; 404/410 subscriptions are pruned automatically. |
 

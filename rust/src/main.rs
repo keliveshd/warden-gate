@@ -53,10 +53,14 @@ pub struct Config {
     /// Second listener for the LAN-only routes (`/token`, `/ui`, `/healthz`).
     /// `0` disables it and everything stays on `port`.
     pub internal_port: u16,
-    pub rauthy_token_url: String,
-    pub rauthy_introspect_url: String,
-    pub rauthy_client_id: String,
-    pub rauthy_client_secret: String,
+    /// OIDC issuer; when set, the token and introspection endpoints are
+    /// discovered from `<issuer>/.well-known/openid-configuration`.
+    pub oidc_issuer: String,
+    /// Explicit endpoints, for providers without discovery or for pinning.
+    pub oidc_token_url: String,
+    pub oidc_introspect_url: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret: String,
     pub auth_cache_secs: u64,
     /// Optional shared secret required on `/token` (in addition to the network).
     pub internal_token: String,
@@ -98,10 +102,13 @@ impl Config {
             request_ttl: env("REQUEST_TTL_SECONDS", "3600").parse().unwrap_or(3600),
             port: env("PORT", "3200").parse().unwrap_or(3200),
             internal_port: env("GATE_INTERNAL_PORT", "0").parse().unwrap_or(0),
-            rauthy_token_url: env("RAUTHY_TOKEN_URL", ""),
-            rauthy_introspect_url: env("RAUTHY_INTROSPECT_URL", ""),
-            rauthy_client_id: env("RAUTHY_CLIENT_ID", ""),
-            rauthy_client_secret: env("RAUTHY_CLIENT_SECRET", ""),
+            // OIDC_* is the documented name; RAUTHY_* is still honoured so an
+            // existing .env keeps working after the generic rename.
+            oidc_issuer: env("OIDC_ISSUER", &env("RAUTHY_ISSUER", "")),
+            oidc_token_url: env("OIDC_TOKEN_URL", &env("RAUTHY_TOKEN_URL", "")),
+            oidc_introspect_url: env("OIDC_INTROSPECT_URL", &env("RAUTHY_INTROSPECT_URL", "")),
+            oidc_client_id: env("OIDC_CLIENT_ID", &env("RAUTHY_CLIENT_ID", "")),
+            oidc_client_secret: env("OIDC_CLIENT_SECRET", &env("RAUTHY_CLIENT_SECRET", "")),
             auth_cache_secs: env("AUTH_CACHE_SECONDS", "60").parse().unwrap_or(60),
             internal_token: env("GATE_INTERNAL_TOKEN", ""),
             vapid_private: env("VAPID_PRIVATE_KEY", ""),
@@ -127,6 +134,9 @@ pub struct AppState {
     pub client: Mutex<Client>,
     pub store: Store,
     pub oauth: Option<oauth::Oauth>,
+    /// Set when an IdP was configured but could not be prepared. The public
+    /// surface then answers 503 instead of falling back to "no auth".
+    pub auth_error: Option<String>,
     pub push: push::Pusher,
     pub ntfy: ntfy::Ntfy,
     pub devices: std::sync::Arc<devices::Devices>,
@@ -146,17 +156,44 @@ impl AppState {
         // Authentication by bearer token is only enforced when an IdP is
         // configured; otherwise the edge is expected to do it (and the gate
         // says so in /healthz).
-        let oauth = if !cfg.rauthy_token_url.is_empty() && !cfg.rauthy_introspect_url.is_empty() {
-            Some(oauth::Oauth::new(
-                cfg.rauthy_token_url.clone(),
-                cfg.rauthy_introspect_url.clone(),
-                cfg.rauthy_client_id.clone(),
-                cfg.rauthy_client_secret.clone(),
-                cfg.base_url.starts_with("https") && std::env::var("GATE_TLS_INSECURE").is_ok(),
+        let insecure_idp =
+            cfg.oidc_issuer.starts_with("https") && std::env::var("GATE_TLS_INSECURE").is_ok();
+        let (oauth, auth_error) = if !cfg.oidc_issuer.is_empty() {
+            match oauth::Oauth::discover(
+                &cfg.oidc_issuer,
+                cfg.oidc_client_id.clone(),
+                cfg.oidc_client_secret.clone(),
+                insecure_idp,
                 cfg.auth_cache_secs,
-            ))
+            ) {
+                Ok(o) => {
+                    eprintln!(
+                        "oidc: discovered {} (token {} / introspect {})",
+                        o.issuer, o.token_url, o.introspect_url
+                    );
+                    (Some(o), None)
+                }
+                Err(e) => {
+                    // Fail closed: a configured-but-broken IdP must not turn the
+                    // gate into an open relay.
+                    eprintln!("oidc: discovery failed: {e}");
+                    (None, Some(e))
+                }
+            }
+        } else if !cfg.oidc_token_url.is_empty() && !cfg.oidc_introspect_url.is_empty() {
+            (
+                Some(oauth::Oauth::new(
+                    cfg.oidc_token_url.clone(),
+                    cfg.oidc_introspect_url.clone(),
+                    cfg.oidc_client_id.clone(),
+                    cfg.oidc_client_secret.clone(),
+                    cfg.base_url.starts_with("https") && std::env::var("GATE_TLS_INSECURE").is_ok(),
+                    cfg.auth_cache_secs,
+                )),
+                None,
+            )
         } else {
-            None
+            (None, None)
         };
         let vapid = if cfg.vapid_private.is_empty() {
             None
@@ -180,6 +217,7 @@ impl AppState {
             devices,
             store,
             oauth,
+            auth_error,
             user_id: Mutex::new(String::new()),
         }
     }
@@ -594,12 +632,18 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
     let auth = match st.oauth.as_ref() {
         Some(o) => json!({
             "mode": "idp",
+            "issuer": o.issuer,
             "token_url": o.token_url,
             "introspect_url": o.introspect_url,
             "service_token": o
                 .service_token()
                 .ok()
                 .map(|t| if include_token { t.json() } else { json!({ "cached": true }) }),
+        }),
+        None if st.auth_error.is_some() => json!({
+            "mode": "broken",
+            "error": st.auth_error,
+            "note": "an identity provider is configured but could not be prepared; /mcp answers 503",
         }),
         None if !st.cfg.gate_token.is_empty() => json!({
             "mode": "token",
@@ -758,6 +802,14 @@ async fn require_bearer(
     req: HttpRequest,
     next: Next,
 ) -> Response {
+    if let Some(e) = st.auth_error.as_deref() {
+        eprintln!("auth refused: {e}");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity provider misconfigured or unreachable",
+        )
+            .into_response();
+    }
     let Some(oauth) = st.oauth.as_ref() else {
         if st.cfg.gate_token.is_empty() {
             return next.run(req).await; // no provider, no secret: the edge owns auth
@@ -821,6 +873,13 @@ async fn token(
         if !ok {
             return (StatusCode::FORBIDDEN, "x-gate-token required").into_response();
         }
+    }
+    if let Some(e) = st.auth_error.as_deref() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("identity provider unavailable: {e}") })),
+        )
+            .into_response();
     }
     let Some(oauth) = st.oauth.as_ref() else {
         if st.cfg.gate_token.is_empty() {

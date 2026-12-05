@@ -22,7 +22,7 @@ chmod 600 .env
 Fill in `BW_HOST`, `BW_EMAIL`, `BW_PASSWORD`, `BW_CLIENTID`, `BW_CLIENTSECRET`,
 `ORG_ID`, `COLLECTION_ID`, `UI_USER`, `UI_PASS`, `APPROVE_SECRET`, `PUBLIC_BASE`.
 
-Optional but recommended: `GATE_INTERNAL_PORT=3201` plus the four `RAUTHY_*`
+Optional but recommended: `GATE_INTERNAL_PORT=3201` plus the four `OIDC_*`
 values. With both set the gate checks bearer tokens itself and mints them on the
 internal listener; without them it stays in `edge` mode (the proxy authenticates).
 
@@ -65,50 +65,59 @@ The gate has two listeners:
 
 ### Option A — the gate authenticates (recommended)
 
-Set `RAUTHY_TOKEN_URL`, `RAUTHY_INTROSPECT_URL`, `RAUTHY_CLIENT_ID`,
-`RAUTHY_CLIENT_SECRET`. The proxy only has to route and rate-limit:
+Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` (the endpoints come from
+discovery) and keep the internal listener on its own port. The proxy then has one job:
+route, and keep the internal port off the internet.
+
+Two server blocks, one name, two ports — the public one carries `/mcp` and the signed
+`/approve` links, the internal one carries the console and token minting:
 
 ```nginx
+# Public surface. Safe to expose: /mcp verifies a bearer token, /approve a signature.
 server {
     listen 443 ssl;
-    server_name gate.example.com;
+    server_name warden-warden-gate.example.com;
 
     resolver 127.0.0.11 valid=10s ipv6=off;
-    set $gate_public    http://warden-gate:3200;
-    set $gate_internal  http://warden-gate:3201;
-
-    # Token minting: LAN/VPN only, never the internet.
-    location = /token {
-        allow 127.0.0.1; allow 10.0.0.0/8; allow 172.16.0.0/12;
-        allow 100.64.0.0/10; allow fd00::/8;
-        deny all;
-        proxy_pass $gate_internal/token$is_args$args;
-    }
-
-    location /ui {
-        allow 127.0.0.1; allow 10.0.0.0/8; allow 172.16.0.0/12;
-        allow 100.64.0.0/10; allow fd00::/8;
-        deny all;
-        proxy_pass $gate_internal;
-    }
-
-    location = /approve { proxy_pass $gate_public; }
+    set $gate_public http://warden-gate:3200;
 
     location /mcp {
-        proxy_pass $gate_public;   # the gate introspects the bearer token
+        proxy_pass $gate_public;      # the gate introspects the bearer token
+        proxy_set_header Authorization $http_authorization;   # do not strip it
         proxy_buffering off;
         proxy_read_timeout 300s;
     }
+
+    location = /approve { proxy_pass $gate_public; }
+    location /assets/   { proxy_pass $gate_public; }
+
+    location / { return 404; }        # nothing else lives here
+}
+
+# Internal surface. Reachable over LAN or VPN only; the allow list is the belt,
+# the separate port is the braces.
+server {
+    listen 8443 ssl;
+    server_name warden-warden-gate.example.com;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $gate_internal http://warden-gate:3201;
+
+    allow 127.0.0.1; allow 10.0.0.0/8; allow 172.16.0.0/12;
+    allow 100.64.0.0/10; allow fd00::/8;
+    deny all;
+
+    location / { proxy_pass $gate_internal; }   # /ui, /ui/devices, /token, /healthz
 }
 ```
 
-Keep the inbound `Authorization` header: the gate needs it. Clients fetch a
-token from `https://…/token` (or from the LAN container network) and send
-`Authorization: Bearer <token>` to `/mcp`.
+Keep the inbound `Authorization` header: the gate needs it. Clients fetch a token from
+`https://…/token` on the internal port (or from the container network) and send
+`Authorization: Bearer <token>` to `/mcp` on the public one.
 
 ### Option B — the edge authenticates
 
-Without the `RAUTHY_*` values the gate answers `auth.mode = "open"` in
+Without the `OIDC_*` values the gate answers `auth.mode = "open"` in
 `/healthz` and accepts every request that reaches it. Then the proxy must do the
 work (`auth_request` against your IdP), and you should strip the `Authorization`
 header before proxying — the gate does not consume it.
@@ -167,7 +176,7 @@ shows "push not configured" — everything else keeps working.
 | Mode | Required variables | Use when |
 | --- | --- | --- |
 | `token` | `GATE_TOKEN` | one credential, no IdP, clients fetch it from the internal `/token` |
-| `idp` | `RAUTHY_TOKEN_URL`, `RAUTHY_INTROSPECT_URL`, `RAUTHY_CLIENT_ID`, `RAUTHY_CLIENT_SECRET` | you already run Rauthy/Keycloak and want per-client revocation |
+| `idp` | `OIDC_TOKEN_URL`, `OIDC_INTROSPECT_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | you already run the IdP/Keycloak and want per-client revocation |
 | `open` | none | the reverse proxy already authenticates (mTLS, OIDC proxy, VPN only) |
 
 `/healthz` echoes the active mode, and `/token` only exists on the internal
