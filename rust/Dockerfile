@@ -25,7 +25,12 @@ RUN mkdir -p src \
 
 COPY src ./src
 COPY static ./static
-RUN cargo build --release
+# `touch` is load-bearing: the stub above left a newer artefact than these
+# copied files, and cargo compares mtimes — without this the final image would
+# ship the empty stub binary, which exits 0 immediately and looks like a crash
+# loop under `restart: unless-stopped`.
+RUN find src -name '*.rs' -exec touch {} + \
+    && cargo build --release
 
 FROM debian:bookworm-slim
 
