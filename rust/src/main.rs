@@ -248,17 +248,10 @@ impl AppState {
 
         // Web Push: delivered by the browser's push service, so a phone keeps
         // receiving these long after it dropped off the VPN.
-        let why = one_line(&req.reason, 60);
-        let mut line = format!("{who} wants {}", req.item_name);
-        if !why.is_empty() {
-            line.push_str(" — ");
-            line.push_str(&why);
-        }
-
         if self.push.enabled() {
             let payload = json!({
                 "title": "warden-gate",
-                "body": line,
+                "body": push_body(&who, &req.item_name, &req.reason),
                 "request_id": req.id,
                 "url": format!("{base}/approve?id={}&mode=ask", req.id),
             });
@@ -288,9 +281,8 @@ impl AppState {
         }
         let channel = self.ntfy.clone();
         let devices = std::sync::Arc::clone(&self.devices);
-        let item = req.item_name.clone();
         let id = req.id.clone();
-        let why = one_line(&req.reason, 90);
+        let body = ntfy_body(&who, &req.item_name, &req.reason);
         let links: Vec<(String, String, String, String, String, String)> = targets
             .into_iter()
             .map(|(dev, topic)| {
@@ -309,11 +301,7 @@ impl AppState {
                 let ok = channel.send_to(
                     &topic,
                     "warden-gate",
-                    &if why.is_empty() {
-                        format!("{who} wants {item}")
-                    } else {
-                        format!("{who} wants {item}\n{why}")
-                    },
+                    &body,
                     &ask,
                     "Use once",
                     "Clone",
@@ -518,6 +506,29 @@ fn approval_link(st: &AppState, id: &str, mode: &str, dev: &str, base: &str) -> 
 /// Collapse whitespace and cut a free-text field down to something that fits
 /// in a notification body. Agents write reasons in one sentence; phones render
 /// about two lines before truncating on their own.
+/// One-line body for a Web Push notification: `{who} wants {item} — {why}`.
+fn push_body(who: &str, item: &str, reason: &str) -> String {
+    let why = one_line(reason, 60);
+    let mut line = format!("{who} wants {item}");
+    if !why.is_empty() {
+        line.push_str(" — ");
+        line.push_str(&why);
+    }
+    line
+}
+
+/// ntfy gets the reason on its own line: the first line stays short enough to
+/// read in the notification shade, the second explains the ask.
+fn ntfy_body(who: &str, item: &str, reason: &str) -> String {
+    let why = one_line(reason, 90);
+    let mut line = format!("{who} wants {item}");
+    if !why.is_empty() {
+        line.push('\n');
+        line.push_str(&why);
+    }
+    line
+}
+
 fn one_line(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
@@ -1621,7 +1632,7 @@ async fn main() {
 
 #[cfg(test)]
 mod reason_tests {
-    use super::one_line;
+    use super::{ntfy_body, one_line, push_body};
 
     #[test]
     fn keeps_short_reasons_intact() {
@@ -1648,5 +1659,26 @@ mod reason_tests {
     #[test]
     fn empty_stays_empty() {
         assert_eq!(one_line("   ", 60), "");
+    }
+
+    #[test]
+    fn push_body_puts_the_reason_on_the_same_line() {
+        assert_eq!(
+            push_body("mcp", "prod-db", "迁移前校验"),
+            "mcp wants prod-db — 迁移前校验"
+        );
+        assert_eq!(
+            push_body("an agent", "prod-db", "  "),
+            "an agent wants prod-db"
+        );
+    }
+
+    #[test]
+    fn ntfy_body_puts_the_reason_on_its_own_line() {
+        assert_eq!(
+            ntfy_body("mcp", "prod-db", "迁移前校验"),
+            "mcp wants prod-db\n迁移前校验"
+        );
+        assert_eq!(ntfy_body("mcp", "prod-db", ""), "mcp wants prod-db");
     }
 }

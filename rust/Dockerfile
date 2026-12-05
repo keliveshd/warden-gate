@@ -4,7 +4,7 @@
 FROM rust:1-bookworm AS build
 
 # Optional crates.io mirror for slow or filtered networks, e.g.
-#   docker compose build --build-arg CARGO_MIRROR=https://rsproxy.cn/index/
+#   docker compose build --build-arg CARGO_MIRROR=sparse+https://rsproxy.cn/index/
 # Left empty the build uses crates.io directly.
 ARG CARGO_MIRROR=""
 
@@ -14,7 +14,15 @@ RUN if [ -n "$CARGO_MIRROR" ]; then \
         "$CARGO_MIRROR" > "$CARGO_HOME/config.toml"; \
     fi
 
+# Dependencies get their own layer: a stub main compiles the whole dependency
+# graph once, so editing a .rs file later reuses it instead of re-downloading
+# and recompiling ~200 crates (that step dominated every rebuild).
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src \
+    && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release \
+    && rm -rf src
+
 COPY src ./src
 COPY static ./static
 RUN cargo build --release
