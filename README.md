@@ -46,6 +46,21 @@ the whole account. This gate narrows that to:
 
 ---
 
+## What it looks like
+
+| Console `/ui` — what is waiting for you | Devices `/ui/devices` — one topic per phone | The link in the notification |
+| --- | --- | --- |
+| ![Console](docs/images/console.png) | ![Devices](docs/images/devices.png) | ![Approval page on a phone](docs/images/approve.png) |
+
+Every screenshot is synthetic: hostnames are `*.example.com`, and the item names, agents
+and devices are invented. Notice the last column of the console — each decided request
+records *where* the answer came from (`ntfy:Pixel 9`, `web`), which is the audit trail you
+get without standing up an IdP.
+
+The right-most image is the point of the signed link: it renders on a phone that has no
+VPN, no session and no console cookie — the URL carries its own proof, expires in 15
+minutes and burns after one decision.
+
 ## Quick start (10 minutes)
 
 ### 0. Prerequisites

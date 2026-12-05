@@ -440,8 +440,50 @@ const APP_CSS: &str = r#":root { --pico-font-family: system-ui, -apple-system, "
 table td { vertical-align: top; }
 td form { margin: 0; }
 td .row { display: flex; gap: .4rem; flex-wrap: wrap; }
-.qr { width: 148px; height: 148px; image-rendering: pixelated; background: #fff; padding: 4px; border-radius: 6px; }
+.qr { width: 104px; height: 104px; image-rendering: pixelated; background: #fff; padding: 4px; border-radius: 6px; }
+td:nth-child(1) { min-width: 6.5rem; }
+td:nth-child(2) { min-width: 10.5rem; }
+td:nth-child(3) { min-width: 11rem; }
+.topic { white-space: nowrap; }
+.deep { word-break: break-all; font-size: .74rem; }
+/* Phones: the three decision buttons stack instead of squeezing into one row. */
+@media (max-width: 520px) {
+  .stack { display: grid; gap: .5rem; }
+  .stack > * { width: 100%; margin: 0; }
+}
 "#;
+
+/// Human-friendly age for the console tables; the screenshot in the README is
+/// the only place a raw epoch would look out of place, and it reads better
+/// everywhere else too.
+fn ago(ts: u64) -> String {
+    let now = now();
+    if ts == 0 || ts > now {
+        return "-".to_string();
+    }
+    let d = now - ts;
+    match d {
+        0..=59 => "刚刚".to_string(),
+        60..=3599 => format!("{} 分钟前", d / 60),
+        3600..=86399 => format!("{} 小时前", d / 3600),
+        _ => format!("{} 天前", d / 86400),
+    }
+}
+
+/// Request states are stable identifiers; the console shows them in Chinese.
+fn status_label(s: &str) -> &'static str {
+    match s {
+        "pending" => "待审批",
+        "approved_once" => "已批准·一次",
+        "approved_clone" => "已批准·克隆",
+        "used" => "已使用",
+        "cloned" => "已克隆",
+        "denied" => "已拒绝",
+        "expired" => "已过期",
+        "clone_failed" => "克隆失败",
+        _ => "未知",
+    }
+}
 
 fn hmac_hex(secret: &str, msg: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
@@ -810,8 +852,8 @@ async fn approve(
              <link rel=stylesheet href=/assets/app.css></head><body><main class=container>\
              <article><header><h2>{name}</h2><p class=mono>{term}</p></header>\
              <p>状态 <kbd>{status}</kbd></p>\
-             <div role=group>\
-             <a role=button href=\"{once}\">用一次（10 分钟）</a>\
+             <div role=group class=stack>\
+             <a role=button href=\"{once}\">用一次（10 分钟内可取）</a>\
              <a role=button class=secondary href=\"{clone}\">克隆进集合</a>\
              <a role=button class=contrast href=\"{deny}\">拒绝</a></div>\
              <footer><small>链接带签名，15 分钟内有效，用过即废。</small></footer>\
@@ -886,15 +928,15 @@ async fn ui(State(st): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> R
     for r in &recent {
         hist.push_str(&format!(
             "<tr><td>{name}</td><td><kbd>{status}</kbd></td><td><small>{by}</small></td>\
-             <td><small class=mono>{at}</small></td></tr>",
+             <td><small>{at}</small></td></tr>",
             name = html_escape(&r.item_name),
-            status = html_escape(&r.status),
+            status = status_label(&r.status),
             by = if r.decided_by.is_empty() {
                 "-".to_string()
             } else {
                 html_escape(&r.decided_by)
             },
-            at = r.created_at,
+            at = ago(r.decided_at.max(r.created_at)),
         ));
     }
     let page = format!(
@@ -1144,7 +1186,7 @@ const PUSH_JS: &str = r#"// Registered by /ui: turn this device into an approval
   try {
     const reg = await navigator.serviceWorker.register('/sw.js');
     const r = await fetch('/push/vapid');
-    if (!r.ok) { say('push is not configured on the server'); return; }
+    if (!r.ok) { say('服务器未配置推送（VAPID）'); return; }
     const { key } = await r.json();
     const raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
     let sub = await reg.pushManager.getSubscription();
@@ -1278,9 +1320,10 @@ async fn devices_page(State(st): State<std::sync::Arc<AppState>>, headers: Heade
         };
         rows.push_str(&format!(
             "<tr><td><strong>{name}</strong><br><small>{owner}</small></td>\
-             <td><span class=mono>{topic}</span><br>{state} <small>已发送 {sends}</small></td>\
+             <td><span class=\"mono topic\">{topic}</span><br>{state} <small>已发送 {sends}</small></td>\
              <td><img class=qr src=\"/ui/qr?dev={id}\" alt=绑定二维码><br>\
-             <small class=mono>ntfy://{host}/{topic}</small></td>\
+             <small class=\"mono deep\">ntfy://{host}</small><br>\
+             <small class=\"mono deep\">{topic}</small></td>\
              <td><div class=row>{actions}</div></td></tr>",
             name = html_escape(&d.name),
             owner = if d.owner.is_empty() {

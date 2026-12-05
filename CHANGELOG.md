@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- Screenshots in both READMEs (docs/images/): the approval console, the device
+  binding page and the phone approval page. They are generated from synthetic
+  ledger data (	ools/seed_screenshots.py + 	ools/shoot.js), so no real
+  hostname, item or device appears in the repository.
 - **ntfy approval channel** (`NTFY_URL` / `NTFY_TOPIC` / `NTFY_TOKEN`). The gate
   publishes each pending request to an ntfy topic; the phone receives it over
   cellular with no VPN, and the notification's three buttons (Use once / Clone /
