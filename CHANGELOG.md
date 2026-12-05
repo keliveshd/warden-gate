@@ -13,6 +13,11 @@
   Deny) are the usual signed, single-use `/approve` links. This is the first
   notification path that needs neither an installed PWA nor inbound
   reachability of the console.
+### Changed
+- Approval notifications now carry **why** the agent is asking, not just which item:
+  Web Push bodies read `mcp wants prod-db — 迁移前的一致性校验`, ntfy puts the reason on a
+  second line, and the phone's `/approve` page prints it under the status. Reasons are
+  flattened to one line and capped at 60 (push) / 90 (ntfy) characters.
 - `/healthz` reports `ntfy: {enabled, topic}` next to `push`.
 
 - **Per-device binding.** `/ui/devices` mints one ntfy topic per phone

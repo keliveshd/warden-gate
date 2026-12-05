@@ -248,10 +248,17 @@ impl AppState {
 
         // Web Push: delivered by the browser's push service, so a phone keeps
         // receiving these long after it dropped off the VPN.
+        let why = one_line(&req.reason, 60);
+        let mut line = format!("{who} wants {}", req.item_name);
+        if !why.is_empty() {
+            line.push_str(" — ");
+            line.push_str(&why);
+        }
+
         if self.push.enabled() {
             let payload = json!({
                 "title": "warden-gate",
-                "body": format!("{who} wants {}", req.item_name),
+                "body": line,
                 "request_id": req.id,
                 "url": format!("{base}/approve?id={}&mode=ask", req.id),
             });
@@ -283,6 +290,7 @@ impl AppState {
         let devices = std::sync::Arc::clone(&self.devices);
         let item = req.item_name.clone();
         let id = req.id.clone();
+        let why = one_line(&req.reason, 90);
         let links: Vec<(String, String, String, String, String, String)> = targets
             .into_iter()
             .map(|(dev, topic)| {
@@ -301,7 +309,11 @@ impl AppState {
                 let ok = channel.send_to(
                     &topic,
                     "warden-gate",
-                    &format!("{who} wants {item}"),
+                    &if why.is_empty() {
+                        format!("{who} wants {item}")
+                    } else {
+                        format!("{who} wants {item}\n{why}")
+                    },
                     &ask,
                     "Use once",
                     "Clone",
@@ -501,6 +513,18 @@ fn approval_link(st: &AppState, id: &str, mode: &str, dev: &str, base: &str) -> 
         "{base}/approve?id={id}&mode={mode}&dev={dev}&{}",
         sign_for(st, id, mode, dev)
     )
+}
+
+/// Collapse whitespace and cut a free-text field down to something that fits
+/// in a notification body. Agents write reasons in one sentence; phones render
+/// about two lines before truncating on their own.
+fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
 }
 
 fn sign(st: &AppState, id: &str, mode: &str) -> String {
@@ -852,6 +876,7 @@ async fn approve(
              <link rel=stylesheet href=/assets/app.css></head><body><main class=container>\
              <article><header><h2>{name}</h2><p class=mono>{term}</p></header>\
              <p>状态 <kbd>{status}</kbd></p>\
+             <p>理由 <small>{reason}</small></p>\
              <div role=group class=stack>\
              <a role=button href=\"{once}\">用一次（10 分钟内可取）</a>\
              <a role=button class=secondary href=\"{clone}\">克隆进集合</a>\
@@ -861,6 +886,11 @@ async fn approve(
             name = html_escape(&req.item_name),
             term = html_escape(&req.term),
             status = html_escape(&req.status),
+            reason = if req.reason.is_empty() {
+                "（未填写）".to_string()
+            } else {
+                html_escape(&req.reason)
+            },
             once = link("once"),
             clone = link("clone"),
             deny = link("deny"),
@@ -1587,4 +1617,36 @@ async fn main() {
         int_res.expect("serve internal");
     }
     let _ = B64URL.encode(""); // keep the import honest
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::one_line;
+
+    #[test]
+    fn keeps_short_reasons_intact() {
+        assert_eq!(one_line("部署脚本要连生产库", 60), "部署脚本要连生产库");
+    }
+
+    #[test]
+    fn flattens_newlines_and_runs_of_spaces() {
+        assert_eq!(
+            one_line("  align  the\n\nschema  first ", 60),
+            "align the schema first"
+        );
+    }
+
+    #[test]
+    fn truncates_on_char_boundaries_with_an_ellipsis() {
+        let long = "一二三四五六七八九十".repeat(3); // 30 chars
+        let got = one_line(&long, 10);
+        assert_eq!(got.chars().count(), 10);
+        assert!(got.ends_with('…'));
+        assert_eq!(got, "一二三四五六七八九…");
+    }
+
+    #[test]
+    fn empty_stays_empty() {
+        assert_eq!(one_line("   ", 60), "");
+    }
 }

@@ -259,9 +259,11 @@ NTFY_TOPIC=warden-gate-<random>   # treat this as the credential
 NTFY_TOKEN=                       # only for token-protected topics
 ```
 
-Notifications carry the item name plus three buttons (Use once / Clone / Deny) that are
-plain signed URLs — the same `/approve` links as everything else, so a tapped button is
-a decision, not a login.
+Notifications carry the item name **and the agent's reason** (`mcp wants prod-db — 迁移前的
+一致性校验`), plus three buttons (Use once / Clone / Deny) that are plain signed URLs — the
+same `/approve` links as everything else, so a tapped button is a decision, not a login.
+The reason is flattened to one line and cut at 60 characters (push) / 90 (ntfy), and the
+same text is repeated on the phone's approval page, so you never have to approve blind.
 
 **Signed link** — anything that can carry a URL works: a chat message, an ntfy topic,
 a webhook. The link is valid for 15 minutes and dies after one use; a bad signature is
