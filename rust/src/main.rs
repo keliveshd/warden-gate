@@ -219,6 +219,13 @@ impl AppState {
         item: &Item,
     ) -> std::result::Result<Request, String> {
         if let Some(existing) = self.store.pending().into_iter().find(|r| r.term == term) {
+            // Re-asking for something already pending should not spam every
+            // device, but a request that has been sitting for a while deserves
+            // one more nudge — a phone bound after it was created would
+            // otherwise never hear about it.
+            if now().saturating_sub(existing.created_at) >= 30 {
+                self.notify(&existing);
+            }
             return Ok(existing);
         }
         let req = mcp::make_request(term, args, item, self.cfg.request_ttl);
