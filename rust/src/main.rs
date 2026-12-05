@@ -2,6 +2,7 @@
 
 mod bw;
 mod crypto;
+mod devices;
 mod mcp;
 mod ntfy;
 mod oauth;
@@ -64,6 +65,12 @@ pub struct Config {
     pub vapid_subject: String,
     pub push_ttl: u32,
     pub push_path: String,
+    /// Per-device registry (append-only JSONL).
+    pub devices_path: String,
+    /// Topic prefix for bound devices: `wg-<name>-<8 hex>`.
+    pub device_prefix: String,
+    /// Public base of the ntfy server, used for the app deep link and QR.
+    pub ntfy_public: String,
     /// ntfy channel; empty `NTFY_TOPIC` disables it.
     pub ntfy: ntfy::Ntfy,
 }
@@ -101,6 +108,9 @@ impl Config {
             vapid_subject: env("VAPID_SUBJECT", "mailto:admin@example.com"),
             push_ttl: env("PUSH_TTL_SECONDS", "300").parse().unwrap_or(300),
             push_path: env("PUSH_SUBS_FILE", "/data/push_subs.jsonl"),
+            devices_path: env("GATE_DEVICES_FILE", "/data/devices.jsonl"),
+            device_prefix: env("GATE_DEVICE_PREFIX", "wg"),
+            ntfy_public: env("NTFY_PUBLIC_URL", ""),
             ntfy: ntfy::Ntfy::new(
                 env("NTFY_URL", "https://ntfy.sh"),
                 env("NTFY_TOPIC", ""),
@@ -119,6 +129,7 @@ pub struct AppState {
     pub oauth: Option<oauth::Oauth>,
     pub push: push::Pusher,
     pub ntfy: ntfy::Ntfy,
+    pub devices: std::sync::Arc<devices::Devices>,
     user_id: Mutex<String>,
 }
 
@@ -160,11 +171,13 @@ impl AppState {
         };
         let pusher = push::Pusher::open(&cfg.push_path, vapid, cfg.push_ttl);
         let ntfy_channel = cfg.ntfy.clone();
+        let devices = std::sync::Arc::new(devices::Devices::open(&cfg.devices_path));
         Self {
             cfg,
             client: Mutex::new(client),
             push: pusher,
             ntfy: ntfy_channel,
+            devices,
             store,
             oauth,
             user_id: Mutex::new(String::new()),
@@ -214,8 +227,10 @@ impl AppState {
         Ok(saved)
     }
 
-    /// Fan a new pending request out to every registered device. The send
-    /// runs on a detached thread so a slow push service never delays MCP.
+    /// Fan a new pending request out to every bound device. Each device has
+    /// its own topic, so a revoked phone stops receiving without a rotation.
+    /// Every send runs on a detached thread: a slow push service never delays
+    /// an MCP call.
     fn notify(&self, req: &Request) {
         let who = if req.agent.is_empty() {
             "an agent".to_string()
@@ -223,7 +238,7 @@ impl AppState {
             req.agent.clone()
         };
         let base = self.cfg.public_base.clone();
-        let link = |mode: &str| format!("{base}/approve?id={}&mode={mode}", req.id);
+
         // Web Push: delivered by the browser's push service, so a phone keeps
         // receiving these long after it dropped off the VPN.
         if self.push.enabled() {
@@ -231,7 +246,7 @@ impl AppState {
                 "title": "warden-gate",
                 "body": format!("{who} wants {}", req.item_name),
                 "request_id": req.id,
-                "url": link("ask"),
+                "url": format!("{base}/approve?id={}&mode=ask", req.id),
             });
             let pusher = self.push.clone();
             std::thread::spawn(move || {
@@ -242,14 +257,42 @@ impl AppState {
                 );
             });
         }
-        // ntfy: works with no VPN at all — the phone talks to a public ntfy
-        // server and approval opens the signed, single-use /approve link.
-        if self.ntfy.enabled() {
-            let channel = self.ntfy.clone();
-            let item = req.item_name.clone();
-            let (ask, once, clone, deny) = (link("ask"), link("once"), link("clone"), link("deny"));
-            std::thread::spawn(move || {
-                channel.send(
+
+        // ntfy: one topic per device. Targeting a specific device embeds its id
+        // in the signature, so the audit trail can say who clicked.
+        let mut targets: Vec<(String, String)> = self
+            .devices
+            .active()
+            .into_iter()
+            .map(|d| (d.id, d.topic))
+            .collect();
+        if targets.is_empty() && self.ntfy.enabled() {
+            targets.push((String::new(), self.cfg.ntfy.topic.clone()));
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let channel = self.ntfy.clone();
+        let devices = std::sync::Arc::clone(&self.devices);
+        let item = req.item_name.clone();
+        let id = req.id.clone();
+        let links: Vec<(String, String, String, String, String, String)> = targets
+            .into_iter()
+            .map(|(dev, topic)| {
+                (
+                    dev.clone(),
+                    topic,
+                    approval_link(self, &id, "ask", &dev, &base),
+                    approval_link(self, &id, "once", &dev, &base),
+                    approval_link(self, &id, "clone", &dev, &base),
+                    approval_link(self, &id, "deny", &dev, &base),
+                )
+            })
+            .collect();
+        std::thread::spawn(move || {
+            for (dev, topic, ask, once, clone, deny) in links {
+                let ok = channel.send_to(
+                    &topic,
                     "warden-gate",
                     &format!("{who} wants {item}"),
                     &ask,
@@ -260,8 +303,41 @@ impl AppState {
                     &clone,
                     &deny,
                 );
-            });
+                if !dev.is_empty() {
+                    devices.touch(&dev, ok, if ok { "" } else { "publish failed" });
+                }
+            }
+        });
+    }
+
+    /// Follow-up message after a decision, so the notification shade stops
+    /// offering buttons that would only answer `409`.
+    fn settle_notice(&self, req: &Request, mode: &str, outcome: &str, dev: &str) {
+        let body = match mode {
+            "once" => "approved for a single use".to_string(),
+            "clone" => format!("cloned into the collection: {outcome}"),
+            "deny" => "denied".to_string(),
+            other => format!("{other}: {outcome}"),
+        };
+        let mut targets: Vec<String> = self.devices.active().into_iter().map(|d| d.topic).collect();
+        if !dev.is_empty() {
+            if let Some(d) = self.devices.get(dev) {
+                targets = vec![d.topic];
+            }
         }
+        if targets.is_empty() && self.ntfy.enabled() {
+            targets.push(self.cfg.ntfy.topic.clone());
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let channel = self.ntfy.clone();
+        let item = req.item_name.clone();
+        std::thread::spawn(move || {
+            for topic in targets {
+                channel.resolve_to(&topic, "warden-gate", &format!("{item}: {body}"));
+            }
+        });
     }
 
     pub fn expire_if_needed(&self, id: &str) -> Option<Request> {
@@ -272,20 +348,34 @@ impl AppState {
         Some(req)
     }
 
-    /// Decide a request: `once`, `clone` or `deny`.
+    /// Decide a request: `once`, `clone` or `deny`. `source` is recorded in
+    /// the audit trail (`web`, `ntfy:<device>`); `dev` is the device id whose
+    /// link was used, if any.
     pub fn decide(&self, id: &str, mode: &str) -> std::result::Result<String, String> {
+        self.decide_as(id, mode, "web", "")
+    }
+
+    pub fn decide_as(
+        &self,
+        id: &str,
+        mode: &str,
+        source: &str,
+        dev: &str,
+    ) -> std::result::Result<String, String> {
         let req = self
             .expire_if_needed(id)
             .ok_or_else(|| format!("unknown request {id}"))?;
         if req.status != "pending" {
             return Err(format!("request is already {}", req.status));
         }
-        match mode {
+        let by = source.to_string();
+        let result = match mode {
             "once" => {
                 let until = now() + self.cfg.once_ttl;
                 self.store.update(id, |r| {
                     r.status = "approved_once".into();
                     r.decided_at = now();
+                    r.decided_by = by.clone();
                     r.expires_at = until;
                 });
                 Ok("approved for a single use".into())
@@ -302,6 +392,7 @@ impl AppState {
                         self.store.update(id, |r| {
                             r.status = "approved_clone".into();
                             r.decided_at = now();
+                            r.decided_by = by.clone();
                         });
                         Ok(format!(
                             "cloned into {} as {new_id}",
@@ -312,6 +403,7 @@ impl AppState {
                         self.store.update(id, |r| {
                             r.status = "clone_failed".into();
                             r.decided_at = now();
+                            r.decided_by = by.clone();
                         });
                         Err(format!("clone failed: {e}"))
                     }
@@ -321,13 +413,28 @@ impl AppState {
                 self.store.update(id, |r| {
                     r.status = "denied".into();
                     r.decided_at = now();
+                    r.decided_by = by.clone();
                 });
                 Ok("denied".into())
             }
             other => Err(format!("unknown mode {other}")),
+        };
+        if let Ok(msg) = &result {
+            self.settle_notice(&req, mode, msg, dev);
         }
+        result
     }
 }
+
+const PICO_CSS: &str = include_str!("../static/pico.min.css");
+const ALPINE_JS: &str = include_str!("../static/alpine.min.js");
+const APP_CSS: &str = r#":root { --pico-font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .82rem; word-break: break-all; }
+table td { vertical-align: top; }
+td form { margin: 0; }
+td .row { display: flex; gap: .4rem; flex-wrap: wrap; }
+.qr { width: 148px; height: 148px; image-rendering: pixelated; background: #fff; padding: 4px; border-radius: 6px; }
+"#;
 
 fn hmac_hex(secret: &str, msg: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
@@ -339,22 +446,49 @@ fn hmac_hex(secret: &str, msg: &str) -> String {
         .collect()
 }
 
+/// Fully-qualified, signed approval URL for one device's notification.
+fn approval_link(st: &AppState, id: &str, mode: &str, dev: &str, base: &str) -> String {
+    format!(
+        "{base}/approve?id={id}&mode={mode}&dev={dev}&{}",
+        sign_for(st, id, mode, dev)
+    )
+}
+
 fn sign(st: &AppState, id: &str, mode: &str) -> String {
+    sign_for(st, id, mode, "")
+}
+
+/// Signature over `id|mode|exp`, extended with the device id when the link is
+/// bound to one device. Longer payload = the click can be attributed later.
+fn sign_for(st: &AppState, id: &str, mode: &str, dev: &str) -> String {
     let exp = now() + 900;
-    let sig = hmac_hex(&st.cfg.approve_secret, &format!("{id}|{mode}|{exp}"));
+    let msg = if dev.is_empty() {
+        format!("{id}|{mode}|{exp}")
+    } else {
+        format!("{id}|{mode}|{exp}|{dev}")
+    };
+    let sig = hmac_hex(&st.cfg.approve_secret, &msg);
     format!("exp={exp}&sig={sig}")
 }
 
-fn verify(st: &AppState, id: &str, mode: &str, exp: u64, sig: &str) -> bool {
+fn verify(st: &AppState, id: &str, mode: &str, exp: u64, sig: &str, dev: &str) -> bool {
     if exp < now() {
         return false;
     }
-    let want = hmac_hex(&st.cfg.approve_secret, &format!("{id}|{mode}|{exp}"));
-    want.len() == sig.len()
-        && want
-            .bytes()
-            .zip(sig.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+    let mut candidates = vec![format!("{id}|{mode}|{exp}")];
+    if !dev.is_empty() {
+        candidates.insert(0, format!("{id}|{mode}|{exp}|{dev}"));
+    }
+    candidates
+        .iter()
+        .any(|msg| ct_eq(&hmac_hex(&st.cfg.approve_secret, msg), sig))
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
             == 0
 }
 
@@ -402,6 +536,11 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
         "auth": auth,
         "push": { "enabled": st.push.enabled(), "subs": st.push.count() },
         "ntfy": { "enabled": st.ntfy.enabled(), "topic": st.ntfy.topic },
+        "devices": {
+            "active": st.devices.active().len(),
+            "total": st.devices.all().len(),
+            "source": "GATE_DEVICES_FILE",
+        },
     }))
 }
 
@@ -634,6 +773,9 @@ struct DecideQuery {
     exp: u64,
     #[serde(default)]
     sig: String,
+    /// Device whose signed link was used; empty for console/web approval.
+    #[serde(default)]
+    dev: String,
 }
 
 async fn approve(
@@ -646,24 +788,27 @@ async fn approve(
         };
         let link = |mode: &str| {
             format!(
-                "/approve?id={}&mode={}&{}",
+                "/approve?id={}&mode={}&dev={}&{}",
                 q.id,
                 mode,
-                sign(&st, &q.id, mode)
+                q.dev,
+                sign_for(&st, &q.id, mode, &q.dev)
             )
         };
         let page = format!(
-            "<!doctype html><meta charset=utf-8>\
+            "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
              <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-             <title>warden-gate</title>\
-             <style>body{{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:1.4rem;background:#0f1115;color:#e6e8ee}}\
-             h2{{font-size:1.15rem;margin:0 0 .4rem}}.m{{color:#8b93a7;font-size:.85rem}}\
-             a.b{{display:block;padding:.75rem;margin:.5rem 0;border-radius:8px;background:#2a2f3a;color:#e6e8ee;\
-             text-decoration:none;text-align:center;font-size:.95rem}}a.r{{background:#3a2326}}</style>\
-             <h2>{name}</h2><p class=m>{term} · 状态 {status}</p>\
-             <a class=b href=\"{once}\">用一次（10 分钟）</a>\
-             <a class=b href=\"{clone}\">克隆进集合</a>\
-             <a class=b r href=\"{deny}\">拒绝</a>",
+             <title>warden-gate · 审批</title>\
+             <link rel=stylesheet href=/assets/pico.css>\
+             <link rel=stylesheet href=/assets/app.css></head><body><main class=container>\
+             <article><header><h2>{name}</h2><p class=mono>{term}</p></header>\
+             <p>状态 <kbd>{status}</kbd></p>\
+             <div role=group>\
+             <a role=button href=\"{once}\">用一次（10 分钟）</a>\
+             <a role=button class=secondary href=\"{clone}\">克隆进集合</a>\
+             <a role=button class=contrast href=\"{deny}\">拒绝</a></div>\
+             <footer><small>链接带签名，15 分钟内有效，用过即废。</small></footer>\
+             </article></main></body></html>",
             name = html_escape(&req.item_name),
             term = html_escape(&req.term),
             status = html_escape(&req.status),
@@ -673,14 +818,24 @@ async fn approve(
         );
         return Html(page).into_response();
     }
-    if !verify(&st, &q.id, &q.mode, q.exp, &q.sig) {
+    if !verify(&st, &q.id, &q.mode, q.exp, &q.sig, &q.dev) {
         return (StatusCode::FORBIDDEN, "bad or expired link").into_response();
     }
-    match st.decide(&q.id, &q.mode) {
+    let source = match st.devices.get(&q.dev) {
+        Some(d) if !d.name.is_empty() => format!("ntfy:{}", d.name),
+        _ if q.dev.is_empty() => "web".to_string(),
+        _ => format!("ntfy:{}", q.dev),
+    };
+    match st.decide_as(&q.id, &q.mode, &source, &q.dev) {
         Ok(msg) => Html(format!(
-            "<!doctype html><meta charset=utf-8><title>warden-gate</title>\
-             <body style=\"font-family:system-ui;padding:2rem\"><h2>{msg}</h2>\
-             <p style=color:#666>request {}</p></body>",
+            "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
+             <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+             <title>warden-gate · 已处理</title>\
+             <link rel=stylesheet href=/assets/pico.css>\
+             <link rel=stylesheet href=/assets/app.css></head><body><main class=container>\
+             <article><h2>{msg}</h2><p class=mono>request {}</p>\
+             <footer><small>可以回到审批台查看后续。</small></footer></article>\
+             </main></body></html>",
             q.id
         ))
         .into_response(),
@@ -696,47 +851,65 @@ async fn ui(State(st): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> R
     let recent = st.store.recent(20);
     let mut rows = String::new();
     for r in &pending {
-        let once = sign(&st, &r.id, "once");
-        let clone = sign(&st, &r.id, "clone");
-        let deny = sign(&st, &r.id, "deny");
         rows.push_str(&format!(
-            "<tr><td><b>{name}</b><br><span class=m>{term}</span></td><td>{reason}</td>\
-             <td class=o>\
-             <a class=b href=\"/approve?id={id}&mode=once&{once}\">用一次</a>\
-             <a class=b href=\"/approve?id={id}&mode=clone&{clone}\">克隆进集合</a>\
-             <a class=b r href=\"/approve?id={id}&mode=deny&{deny}\">拒绝</a></td></tr>",
+            "<tr><td><strong>{name}</strong><br><small class=mono>{term}</small></td>\
+             <td><small>{reason}</small></td>\
+             <td><div role=group>\
+             <a role=button href=\"/approve?id={id}&mode=once&{once}\">用一次</a>\
+             <a role=button class=secondary href=\"/approve?id={id}&mode=clone&{clone}\">克隆</a>\
+             <a role=button class=contrast href=\"/approve?id={id}&mode=deny&{deny}\">拒绝</a>\
+             </div></td></tr>",
             name = html_escape(&r.item_name),
             term = html_escape(&r.term),
-            reason = html_escape(&r.reason),
+            reason = if r.reason.is_empty() {
+                "-".to_string()
+            } else {
+                html_escape(&r.reason)
+            },
             id = r.id,
+            once = sign(&st, &r.id, "once"),
+            clone = sign(&st, &r.id, "clone"),
+            deny = sign(&st, &r.id, "deny"),
         ));
     }
     if rows.is_empty() {
-        rows = "<tr><td colspan=3 class=m>没有待审批的请求</td></tr>".into();
+        rows = "<tr><td colspan=3><small>没有待审批的请求</small></td></tr>".into();
     }
     let mut hist = String::new();
     for r in &recent {
         hist.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td class=m>{}</td></tr>",
-            html_escape(&r.item_name),
-            html_escape(&r.status),
-            r.created_at
+            "<tr><td>{name}</td><td><kbd>{status}</kbd></td><td><small>{by}</small></td>\
+             <td><small class=mono>{at}</small></td></tr>",
+            name = html_escape(&r.item_name),
+            status = html_escape(&r.status),
+            by = if r.decided_by.is_empty() {
+                "-".to_string()
+            } else {
+                html_escape(&r.decided_by)
+            },
+            at = r.created_at,
         ));
     }
     let page = format!(
-        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>warden-gate</title><style>\
-         body{{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:1.2rem;background:#0f1115;color:#e6e8ee}}\
-         h1{{font-size:1.2rem;margin:.2rem 0 1rem}}table{{width:100%;border-collapse:collapse;font-size:.92rem}}\
-         td{{padding:.6rem;border-bottom:1px solid #23262e;vertical-align:top}}\
-         .m{{color:#8b93a7;font-size:.8rem}}.o{{white-space:nowrap}}\
-         .b{{display:inline-block;padding:.35rem .6rem;margin:.15rem;border-radius:6px;background:#2a2f3a;color:#e6e8ee;text-decoration:none;font-size:.85rem}}\
-         .r{{background:#3a2326}}a:active{{opacity:.7}}</style>\
-         <h1>warden-gate · {label}</h1>\
-         <table>{rows}</table><h1 style=\"margin-top:1.6rem\">最近</h1><table>{hist}</table>\
-         <p class=m id=pushstate style=\"margin-top:1.2rem\">推送未启用</p>\
-         <script src=\"/ui/push.js\"></script>",
+        "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
+         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <title>warden-gate · 审批台</title>\
+         <link rel=stylesheet href=/assets/pico.css><link rel=stylesheet href=/assets/app.css>\
+         <script defer src=/assets/alpine.js></script></head><body x-data>\
+         <main class=container>\
+         <header><hgroup><h1>warden-gate</h1>\
+         <p>{label} · <a href=/ui/devices>设备管理</a> · {devices} 台设备在线</p></hgroup></header>\
+         <section><h2>待审批</h2>\
+         <table><thead><tr><th>条目</th><th>理由</th><th>操作</th></tr></thead>\
+         <tbody>{rows}</tbody></table></section>\
+         <section><h2>最近</h2>\
+         <table><thead><tr><th>条目</th><th>状态</th><th>来源</th><th>时间</th></tr></thead>\
+         <tbody>{hist}</tbody></table></section>\
+         <footer><small id=pushstate>推送未启用</small></footer>\
+         <script src=/ui/push.js></script>\
+         </main></body></html>",
         label = html_escape(&st.cfg.collection_label),
+        devices = st.devices.active().len(),
     );
     Html(page).into_response()
 }
@@ -749,7 +922,11 @@ async fn ui_approve(
     if !basic_ok(&st, &headers) {
         return unauthorized();
     }
-    match st.decide(&q.id, &q.mode) {
+    let source = match st.devices.get(&q.dev) {
+        Some(d) if !d.name.is_empty() => format!("ntfy:{}", d.name),
+        _ => "web".to_string(),
+    };
+    match st.decide_as(&q.id, &q.mode, &source, &q.dev) {
         Ok(msg) => (
             StatusCode::SEE_OTHER,
             [("location", "/ui"), ("x-msg", msg.as_str())],
@@ -994,6 +1171,247 @@ async fn ui_push_js() -> Response {
 /// Public surface: the MCP endpoint (bearer-guarded when an IdP or shared token
 /// is configured), the signed approval link, and the PWA files the approval
 /// page needs.
+#[derive(serde::Deserialize)]
+struct DeviceForm {
+    name: String,
+    #[serde(default)]
+    owner: String,
+}
+
+#[derive(serde::Deserialize)]
+struct DeviceIdForm {
+    id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct QrQuery {
+    #[serde(default)]
+    dev: String,
+    /// Raw text override, so the page can also offer an `https://` link.
+    #[serde(default)]
+    t: String,
+}
+
+/// `ntfy://<host>/<topic>` deep link: the ntfy Android app registers this
+/// scheme, so a bound phone is one tap away from subscribing.
+fn ntfy_host(cfg: &Config) -> String {
+    let raw = if cfg.ntfy_public.is_empty() {
+        &cfg.ntfy.url
+    } else {
+        &cfg.ntfy_public
+    };
+    raw.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn qr_svg(text: &str) -> Response {
+    match qrcode::QrCode::new(text.as_bytes()) {
+        Ok(code) => {
+            let svg = code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(240, 240)
+                .dark_color(qrcode::render::svg::Color("#e6e8ee"))
+                .light_color(qrcode::render::svg::Color("#0f1115"))
+                .build();
+            (
+                StatusCode::OK,
+                [("content-type", "image/svg+xml; charset=utf-8")],
+                svg,
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, format!("bad payload: {e}")).into_response(),
+    }
+}
+
+async fn device_qr(
+    State(st): State<std::sync::Arc<AppState>>,
+    Query(q): Query<QrQuery>,
+) -> Response {
+    // Deliberately unauthenticated: `<img>` tags do not carry Basic auth
+    // reliably, and the route lives only on the LAN-only internal listener.
+    let payload = if !q.t.is_empty() {
+        q.t
+    } else if let Some(dev) = st.devices.get(&q.dev) {
+        format!("ntfy://{}/{}", ntfy_host(&st.cfg), dev.topic)
+    } else {
+        return (StatusCode::NOT_FOUND, "unknown device").into_response();
+    };
+    qr_svg(&payload)
+}
+
+async fn devices_page(State(st): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let host = ntfy_host(&st.cfg);
+    let mut rows = String::new();
+    for d in st.devices.all() {
+        let actions = if d.revoked {
+            format!(
+                "<form method=post action=/ui/devices/restore>\
+                 <input type=hidden name=id value={id}><button class=secondary>恢复</button></form>",
+                id = d.id
+            )
+        } else {
+            format!(
+                "<form method=post action=/ui/devices/revoke>\
+                 <input type=hidden name=id value={id}><button class=contrast>吊销</button></form>\
+                 <form method=post action=/ui/devices/rotate>\
+                 <input type=hidden name=id value={id}><button class=secondary>换 topic</button></form>",
+                id = d.id
+            )
+        };
+        let state = if d.revoked {
+            "<mark>已吊销</mark>".to_string()
+        } else {
+            "<ins>在线</ins>".to_string()
+        };
+        rows.push_str(&format!(
+            "<tr><td><strong>{name}</strong><br><small>{owner}</small></td>\
+             <td><span class=mono>{topic}</span><br>{state} <small>已发送 {sends}</small></td>\
+             <td><img class=qr src=\"/ui/qr?dev={id}\" alt=绑定二维码><br>\
+             <small class=mono>ntfy://{host}/{topic}</small></td>\
+             <td><div class=row>{actions}</div></td></tr>",
+            name = html_escape(&d.name),
+            owner = if d.owner.is_empty() {
+                "-".to_string()
+            } else {
+                html_escape(&d.owner)
+            },
+            topic = html_escape(&d.topic),
+            state = state,
+            sends = d.sends,
+            id = d.id,
+            host = html_escape(&host),
+            actions = actions,
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=4><small>还没有绑定设备</small></td></tr>".into();
+    }
+    let page = format!(
+        "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
+         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <title>warden-gate · 设备</title>\
+         <link rel=stylesheet href=/assets/pico.css><link rel=stylesheet href=/assets/app.css>\
+         <script defer src=/assets/alpine.js></script></head><body x-data>\
+         <main class=container>\
+         <header><hgroup><h1>绑定设备</h1><p>每台设备一个独立 topic；吊销立即停发，换 topic 让旧链接失效。</p></hgroup>\
+         <p><a role=button class=secondary href=/ui>返回审批台</a></p></header>\
+         <table><thead><tr><th>设备</th><th>topic</th><th>绑定</th><th>操作</th></tr></thead>\
+         <tbody>{rows}</tbody></table>\
+         <section><h2>绑定新设备</h2>\
+         <form method=post action=/ui/devices/add>\
+           <div class=grid>\
+             <label>名称<input name=name placeholder=\"Pixel 9\" required></label>\
+             <label>主人<input name=owner placeholder=\"可留空\"></label>\
+           </div>\
+           <button type=submit>生成 topic 与二维码</button></form>\
+         <p><small>用手机 ntfy 应用扫描二维码，或在应用内添加订阅并填入上面的 topic。</small></p>\
+         </section></main></body></html>"
+    );
+    Html(page).into_response()
+}
+
+async fn device_add(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<DeviceForm>,
+) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    if form.name.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "name required").into_response();
+    }
+    let dev = st
+        .devices
+        .add(&form.name, &form.owner, &st.cfg.device_prefix);
+    (
+        StatusCode::SEE_OTHER,
+        [
+            ("location", "/ui/devices"),
+            ("x-device-id", dev.id.as_str()),
+        ],
+    )
+        .into_response()
+}
+
+async fn device_revoke(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<DeviceIdForm>,
+) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let _ = st.devices.revoke(&form.id);
+    (StatusCode::SEE_OTHER, [("location", "/ui/devices")]).into_response()
+}
+
+async fn device_restore(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<DeviceIdForm>,
+) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let _ = st.devices.restore(&form.id);
+    (StatusCode::SEE_OTHER, [("location", "/ui/devices")]).into_response()
+}
+
+async fn device_rotate(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<DeviceIdForm>,
+) -> Response {
+    if !basic_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let _ = st.devices.rotate(&form.id, &st.cfg.device_prefix);
+    (StatusCode::SEE_OTHER, [("location", "/ui/devices")]).into_response()
+}
+
+async fn pico_css() -> Response {
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "text/css; charset=utf-8"),
+            ("cache-control", "public, max-age=86400"),
+        ],
+        PICO_CSS,
+    )
+        .into_response()
+}
+
+async fn app_css() -> Response {
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "text/css; charset=utf-8"),
+            ("cache-control", "public, max-age=86400"),
+        ],
+        APP_CSS,
+    )
+        .into_response()
+}
+
+async fn alpine_js() -> Response {
+    (
+        StatusCode::OK,
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "public, max-age=86400"),
+        ],
+        ALPINE_JS,
+    )
+        .into_response()
+}
+
 fn public_router(st: Arc<AppState>) -> Router {
     Router::new()
         .route("/mcp", post(mcp_endpoint))
@@ -1004,6 +1422,9 @@ fn public_router(st: Arc<AppState>) -> Router {
         .route("/sw.js", get(sw_js))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon.svg", get(icon))
+        .route("/assets/pico.css", get(pico_css))
+        .route("/assets/app.css", get(app_css))
+        .route("/assets/alpine.js", get(alpine_js))
         .with_state(st)
 }
 
@@ -1021,14 +1442,23 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
         .route("/push/subscribe", post(push_subscribe))
         .route("/push/unsubscribe", post(push_unsubscribe))
         .route("/push/test", post(push_test))
-        .route("/ui/push.js", get(ui_push_js));
+        .route("/ui/push.js", get(ui_push_js))
+        .route("/ui/devices", get(devices_page))
+        .route("/ui/devices/add", post(device_add))
+        .route("/ui/devices/revoke", post(device_revoke))
+        .route("/ui/devices/restore", post(device_restore))
+        .route("/ui/devices/rotate", post(device_rotate))
+        .route("/ui/qr", get(device_qr));
     if standalone {
         r = r
             .route("/healthz", get(healthz))
             .route("/approve", get(approve))
             .route("/sw.js", get(sw_js))
             .route("/manifest.webmanifest", get(manifest))
-            .route("/icon.svg", get(icon));
+            .route("/icon.svg", get(icon))
+            .route("/assets/pico.css", get(pico_css))
+            .route("/assets/app.css", get(app_css))
+            .route("/assets/alpine.js", get(alpine_js));
     }
     if st.cfg.debug {
         r = r

@@ -25,6 +25,9 @@ pub struct Request {
     pub used_at: u64,
     #[serde(default)]
     pub agent: String,
+    /// Which channel settled the request: `web`, `ntfy:<device>` or `push`.
+    #[serde(default)]
+    pub decided_by: String,
 }
 
 pub struct Store {
@@ -158,6 +161,7 @@ mod tests {
             item_id: "item-1".to_string(),
             item_name: term.to_string(),
             status: "pending".to_string(),
+            decided_by: String::new(),
             created_at: 1,
             expires_at: 9_999_999_999,
             decided_at: 0,

@@ -101,6 +101,30 @@ reverse proxy owns authentication. `/healthz` reports which mode is active.
 | `NTFY_URL` | `https://ntfy.sh` | ntfy server base; self-hosted works too |
 | `NTFY_TOPIC` | – | ntfy topic name; empty disables the channel |
 | `NTFY_TOKEN` | – | optional bearer token for `NTFY_TOKEN_AUTH` topics |
+| `NTFY_PUBLIC_URL` | – | public base used for the `ntfy://` deep link and QR; falls back to `NTFY_URL` |
+| `GATE_DEVICES_FILE` | `/data/devices.jsonl` | per-device topic ledger (append-only, last line wins) |
+| `GATE_DEVICE_PREFIX` | `wg` | topic prefix: `wg-<slug>-<8 hex>` |
+
+## Console and devices
+
+The console is not a SPA: three routes render server-side HTML, styled by a
+vendored Pico.css and React-free interactivity from Alpine.js. Both files are
+`include_str!`-ed into the binary and served from `/assets/*`, so the gate has no
+CDN dependency and the pages still render on a phone that is off the VPN.
+
+| Route | Listener | Purpose |
+| --- | --- | --- |
+| `/ui` | internal | pending requests, three signed actions, recent decisions |
+| `/ui/devices` | internal | add a phone, show its topic + QR, revoke, rotate |
+| `/ui/qr?dev=<id>` | internal | SVG QR of the device's `ntfy://` deep link |
+| `/approve?mode=ask` | public | the mobile landing page behind a notification |
+| `/approve?mode=once|clone|deny` | public | signature-checked decision |
+
+Devices live in an append-only JSONL ledger: every mutation appends a full
+record and the last line wins, which keeps rotation and revocation auditable
+without a database. Requests remember the device they were addressed to, so
+`notify` targets that topic only (`decided_by = ntfy:<name>`), and `settle_notice`
+sends the outcome back to the same phone.
 
 ## Running it
 

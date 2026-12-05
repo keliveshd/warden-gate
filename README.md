@@ -257,6 +257,23 @@ a webhook. The link is valid for 15 minutes and dies after one use; a bad signat
 > often off the VPN, publish them and let the **ntfy** channel do the waking — that path
 > needs neither Netbird nor an open console.
 
+### Binding a phone (one topic per device)
+
+Open `/ui/devices` on the internal listener, give the phone a name and an
+optional owner, and you get a topic plus a QR code. The QR encodes an
+`ntfy://<host>/<topic>` deep link, so the ntfy app subscribes in one tap; the
+same topic can be typed by hand.
+
+Each request carries the device id it was sent to, so notifications go to that
+phone only and `/ui` shows where the decision came from
+(`decided_by = ntfy:<name>`). `Revoke` stops delivery for one device at once,
+`rotate` issues a new topic and makes the old links useless, and deleting
+`NTFY_TOPIC` disables the channel for everybody.
+
+The console is Pico.css + Alpine.js, served from the binary under `/assets/*`:
+no CDN, no build step, no JavaScript framework to maintain, and it still renders
+on a phone that is off the VPN (the `/approve` pages are public and signed).
+
 ## Choosing an auth mode
 
 The gate decides by what you configure, and `/healthz` reports the result:

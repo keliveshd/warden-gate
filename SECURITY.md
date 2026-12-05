@@ -1,5 +1,18 @@
 # Security policy
 
+## Device topics are credentials
+
+An ntfy topic name is all an attacker needs to read a notification, so treat
+`wg-<name>-<8hex>` as a secret: it is shown once per device in `/ui/devices` and
+only over the internal listener. Revoking a device stops the gate from
+publishing to it; rotating issues a new topic and invalidates any link someone
+may have copied. The QR code contains the same string, so do not screenshot it
+into a shared chat.
+
+`decided_by` is attribution, not authentication: it is derived from the device
+id embedded in the signed link, so a leaked link still attributes to the device
+it was minted for.
+
 ## Reporting a vulnerability
 
 Open a private security advisory on GitHub

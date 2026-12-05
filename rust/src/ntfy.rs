@@ -81,9 +81,7 @@ impl Ntfy {
         !self.topic.is_empty()
     }
 
-    /// Publish a message whose tap opens `click`. `ntfy` renders the
-    /// `Actions` header as buttons, so a phone can approve straight from the
-    /// notification shade.
+    /// Publish to the channel's configured topic (single-device setups).
     #[allow(clippy::too_many_arguments)]
     pub fn send(
         &self,
@@ -96,12 +94,42 @@ impl Ntfy {
         once: &str,
         clone: &str,
         deny: &str,
-    ) {
-        if !self.enabled() {
-            return;
+    ) -> bool {
+        let topic = self.topic.clone();
+        self.send_to(
+            &topic,
+            title,
+            body,
+            click,
+            once_label,
+            clone_label,
+            deny_label,
+            once,
+            clone,
+            deny,
+        )
+    }
+
+    /// Publish one approval request to a specific topic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_to(
+        &self,
+        topic: &str,
+        title: &str,
+        body: &str,
+        click: &str,
+        once_label: &str,
+        clone_label: &str,
+        deny_label: &str,
+        once: &str,
+        clone: &str,
+        deny: &str,
+    ) -> bool {
+        if topic.is_empty() {
+            return false;
         }
-        let mut payload = json!({
-            "topic": self.topic,
+        let payload = json!({
+            "topic": topic,
             "title": title,
             "message": body,
             "priority": 4,
@@ -113,8 +141,28 @@ impl Ntfy {
                 {"action": "view", "label": deny_label, "url": deny},
             ],
         });
+        self.post(topic, payload)
+    }
+
+    /// Follow-up message once a request is settled, so the shade stops showing
+    /// buttons that would only answer `409`.
+    pub fn resolve_to(&self, topic: &str, title: &str, body: &str) -> bool {
+        if topic.is_empty() {
+            return false;
+        }
+        let payload = json!({
+            "topic": topic,
+            "title": title,
+            "message": body,
+            "priority": 3,
+            "tags": ["white_check_mark"],
+        });
+        self.post(topic, payload)
+    }
+
+    fn post(&self, topic: &str, mut payload: Value) -> bool {
         Value::as_object_mut(&mut payload)
-            .unwrap()
+            .expect("payload object")
             .retain(|_, v| !v.is_null());
         let url = format!("{}/", self.url);
         let mut req = self
@@ -126,8 +174,14 @@ impl Ntfy {
             req = req.set("Authorization", &format!("Bearer {}", self.token));
         }
         match req.send_json(payload) {
-            Ok(_) => eprintln!("ntfy: published to {}", self.topic),
-            Err(e) => eprintln!("ntfy: publish failed: {e}"),
+            Ok(_) => {
+                eprintln!("ntfy: published to {topic}");
+                true
+            }
+            Err(e) => {
+                eprintln!("ntfy: publish to {topic} failed: {e}");
+                false
+            }
         }
     }
 }

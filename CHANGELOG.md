@@ -11,6 +11,16 @@
   reachability of the console.
 - `/healthz` reports `ntfy: {enabled, topic}` next to `push`.
 
+- **Per-device binding.** `/ui/devices` mints one ntfy topic per phone
+  (`wg-<name>-<8hex>`), shows a QR code with the `ntfy://` deep link, and can
+  revoke or rotate a device. Requests remember the device they were sent to, so
+  notifications no longer fan out to every subscriber, and the ledger records
+  `decided_by = ntfy:<name>`.
+- **Console rebuilt on Pico.css + Alpine.js**, both vendored into the binary and
+  served from `/assets/*` — no CDN, no bundler, no hand-written CSS framework.
+  `/ui`, `/ui/devices` and the public `/approve` pages share the same styling.
+- `/healthz` reports `devices: {active, total, source}`.
+
 ### Changed
 - README (both languages) rewritten as a usage guide: prerequisites table,
   10-minute quick start, client configuration for Claude Code / JSON-configured
