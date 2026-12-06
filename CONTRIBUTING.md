@@ -16,7 +16,7 @@ python -m unittest discover -s tests -v
 Docker path:
 
 ```bash
-cp .env.example .env      # fill in the two uuids and a UI_PASS
+cp .env.example .env      # fill in BW_HOST and the two uuids; the wizard asks the rest
 docker compose build && docker compose up -d
 curl -s localhost:3200/healthz | jq
 ```

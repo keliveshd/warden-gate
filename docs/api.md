@@ -21,19 +21,42 @@ Supported JSON-RPC methods: `initialize`, `notifications/initialized`,
 Search the collection. Never returns secrets.
 
 ```json
-{ "query": "prod", "limit": 20 }
+{ "query": "prod", "collection": "team", "limit": 20 }
 ```
+
+`collection` is a label or (case-insensitively) an id; it defaults to the first
+configured collection. With several collections the MCP tool description names
+them, so `tools/list` doubles as discovery.
 
 ```json
 {
-  "collection": "AgentSecrets",
-  "results": [{ "id": "…", "name": "prod-db", "username": "app" }],
-  "personal_only_matches": 3
+  "collection": "team",
+  "count": 1,
+  "results": [{ "id": "…", "name": "prod-db", "username": "app" }]
 }
 ```
 
-`personal_only_matches > 0` means the owner has matching items the agent cannot
-see — the cue to call `vault_request`.
+`vault_search` sees one collection and nothing else: ciphers are filtered by
+`collectionIds` server-side, and the gate holds no key for anybody's personal
+vault. What it *can* reach personally depends on which account the gate runs as —
+see `vault_get` below.
+
+### Which account the gate runs as
+
+The gate always syncs as **one** Bitwarden account, and `/sync` only ever returns
+that account's own ciphers: its personal items plus the org ciphers in the
+collections it was granted.
+
+| `GATE_AUTH_MODE` | the account | what "personal vault" means here |
+| --- | --- | --- |
+| `account` / `key` | your own account | your personal items — the fallback in `vault_get` can read their **names** and file an approval for one; the gate process itself handles that metadata |
+| `manual` | whatever you lend at `/ui/authorize` | the same trade-off, but only for the length of that run |
+| dedicated gate account | a separate, read-only member | that account's own (normally empty) vault — your personal items stay invisible to it, names included |
+
+With a dedicated gate account the gate cannot enumerate your personal vault at
+all: another user's ciphers are never part of its `/sync`, and no key in the
+process decrypts them. That is the whole point of the mode, and the cost is that
+sharing something with the agent means moving it into the collection first.
 
 ### `vault_get`
 
@@ -119,6 +142,7 @@ Create a login directly in the collection (write path, no approval needed).
 ```json
 {
   "name": "new-service",
+  "collection": "team",
   "username": "svc",
   "password": "…",
   "uris": ["https://new-service.internal"],
@@ -144,9 +168,12 @@ disables it). Routes marked **internal** do not exist on the public listener.
 |---|---|---|---|
 | `POST /mcp`, `POST /sse` | public | Bearer (introspected) or edge | MCP endpoint |
 | `GET /approve?id=&mode=&exp=&sig=` | both | signed link | Decisions from a notification; `mode=ask` renders a confirm page |
-| `GET /healthz` | both | none | `{status, session, collection, collection_id, pending, requests, upstream, listeners, auth}` |
+| `GET /healthz` | both | none | `{status, session, collections[{label,default}], pending, requests, upstream, listeners, auth}` |
 | `GET /token[?refresh=1]` | internal | LAN/VPN + optional `X-Gate-Token` | Mints a `client_credentials` token; cached and refreshed at 80 % of its lifetime |
-| `GET /ui` | internal | HTTP Basic (`UI_USER`/`UI_PASS`) | Pending requests, history, decision buttons, signed links |
+| `GET /ui` | internal | signed session cookie, or HTTP Basic | Pending requests, history, decision buttons, signed links |
+| `GET /ui/init` | internal | open while the console account is unset | create the console account, then a session cookie |
+| `GET /ui/authorize` | internal | session cookie | `manual` auth mode: lend vault credentials until restart |
+| `GET /setup` | internal | LAN, or `?t=<setup token>` | first-run wizard (vault auth mode, prove login, restart) |
 | `GET /ui/approve?id=&mode=` | internal | HTTP Basic | Query-string actions: `once`, `clone`, `deny` |
 | `GET /debug/sync` | internal | Basic + `GATE_DEBUG=1` | Sync dump for debugging |
 | `GET /debug/delete?id=` | internal | Basic + `GATE_DEBUG=1` | Maintenance delete; never expose this |

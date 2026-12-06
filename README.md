@@ -53,7 +53,8 @@ the whole account. This gate narrows that to:
 | ![Console](docs/images/console.png) | ![Devices](docs/images/devices.png) | ![Approval page on a phone](docs/images/approve.png) |
 
 Every screenshot is synthetic: hostnames are `*.example.com`, and the item names, agents
-and devices are invented. Notice the last column of the console — each decided request
+and devices are invented. They predate the current design system, so expect the new
+console to look tighter than these captures — same layout, same flow. Notice the last column of the console — each decided request
 records *where* the answer came from (`ntfy:Pixel 9`, `web`), which is the audit trail you
 get without standing up an IdP.
 
@@ -83,20 +84,34 @@ cd warden-gate
 cp .env.example .env
 ```
 
-Fill in the six values that matter first:
+Fill in the upstream and the collection — everything account-shaped is asked by the
+first-run wizard, not baked into `.env`:
 
 ```ini
 BW_HOST=http://10.0.0.10:21080          # your Vaultwarden, as seen from the container
-BW_EMAIL=you@example.com
-BW_PASSWORD=<master password>
-BW_CLIENTID=user.<uuid>                 # from the API key page
-BW_CLIENTSECRET=<api key secret>
 ORG_ID=<organization uuid>
-COLLECTION_ID=<collection uuid>
-UI_PASS=<a password for the console>
+COLLECTION_ID=<collection uuid>         # one collection; or use the line below
+# COLLECTIONS=<uuid>:team,<uuid2>:db    # several collections, first one is the default
 APPROVE_SECRET=<openssl rand -base64 32>
 PUBLIC_BASE=https://gate.example.com    # used in push payloads and links
 ```
+
+Then open `http://<host>:3201/setup`. From the LAN it needs no token (the box is
+already inside the trust boundary); from outside, the token is in
+`/data/setup-token.txt` or the startup log. The wizard asks for one of three ways to
+reach the vault:
+
+| Mode | What you hand over | What the gate keeps |
+| --- | --- | --- |
+| `account` | a Vaultwarden account + master password | the password, in `setup.json` (0600) |
+| `key` | only the derived `user_key` | the key, no password |
+| `manual` | nothing — lend credentials at `/ui/authorize` | nothing; a restart forgets it |
+
+An account with 2FA turned on cannot log in unattended: use its **personal API key**
+(`client_id` + `secret`), which the wizard accepts next to the password. The wizard
+proves the login before writing anything, then restarts the process itself — if it
+refuses, the message names the reason (`mac mismatch` = wrong master password,
+`2fa` = code needed, `400` = API key rejected).
 
 Everything else is optional and documented inline in [`.env.example`](.env.example);
 the full variable reference is in [`docs/rust-server.md`](docs/rust-server.md).
@@ -112,21 +127,27 @@ curl -s localhost:3200/healthz | jq
 {
   "status": "ok",
   "upstream": "http://10.0.0.10:21080",
-  "collection": "AgentSecrets",
-  "collection_id": "0000…",
+  "collections": [{ "label": "team", "default": true }, { "label": "db", "default": false }],
   "session": true,
   "pending": 0,
   "requests": 0,
   "listeners": { "public": 3200, "internal": 3201 },
   "auth": { "mode": "open", "note": "no bearer enforcement: the edge owns auth" },
   "push": { "enabled": false, "subs": 0 },
-  "ntfy": { "enabled": false, "topic": "" }
+  "ntfy": { "enabled": false, "topic": "" },
+  "devices": { "active": 0, "total": 0, "source": "GATE_DEVICES_FILE" },
+  "passwordless": { "supported": [] },
+  "setup": { "needed": false }
 }
 ```
 
-`session: true` means the login worked and the collection key is unwrapped. If it is
+`session: true` means the login worked and the collection key is unwrapped. The
+`collections` array carries labels only — the upstream ids stay out of `/healthz`. If it is
 `false`, check the logs — `login failed (will retry on first call)` in there names the
-reason (wrong password, 2FA still on, API key not enabled).
+reason (wrong password, 2FA still on, API key not enabled). `setup.needed: true` means
+the wizard has not run yet: `/mcp` answers 503 on purpose, and `passwordless.supported`
+will stay empty until the upstream trusted-device PRs merge (see
+[`docs/passwordless.md`](docs/passwordless.md)).
 
 ### 3. Point an agent at it
 
@@ -209,15 +230,30 @@ returns it directly with `"source": "collection"` — no approval involved.
 
 | Tool | Parameters | Returns |
 | --- | --- | --- |
-| `vault_search` | `query?` (substring, omit for all) | `{collection, count, results[{id,name,username}]}` — never secrets |
-| `vault_get` | `term` (name or substring), `reason?` | hit → `{source:"collection", item{…,password}}`; miss → `{status:"pending", request_id, candidates}`; nothing anywhere → `{status:"not_found"}` |
-| `vault_request` | `term`, `reason?` | files a request without trying the collection first → `{status:"pending", request_id}` |
+| `vault_search` | `query?` (substring, omit for all), `collection?` | `{collection, count, results[{id,name,username}]}` — never secrets |
+| `vault_get` | `term` (name or substring), `collection?`, `reason?` | hit → `{source:"collection", item{…,password}}`; miss → `{status:"pending", request_id, candidates}`; nothing anywhere → `{status:"not_found"}` |
+| `vault_request` | `term`, `collection?`, `reason?` | files a request without trying the collection first → `{status:"pending", request_id}` |
 | `vault_request_status` | `request_id` | `{request_id, status, expires_at}` |
 | `vault_redeem` | `request_id` | `approved_once` → `{status:"used", item{…}}`; `approved_clone` → `{status:"cloned"}` |
-| `vault_store` | `name`, `password`, `username?`, `uri?`, `notes?` | `{status:"stored", id}` |
+| `vault_store` | `name`, `password`, `username?`, `uri?`, `notes?`, `collection?` | `{status:"stored", id, collection}` |
 
 `status` is one of `pending`, `approved_once`, `approved_clone`, `used`, `cloned`,
 `denied`, `expired`. There is no `delete` and no `move` — by design.
+
+### More than one collection
+
+The gate can read several collections of the same organization. The tool
+descriptions look like `Collections: team (default), db. Pass \`collection\` to pick
+one.`, so an agent learns the names from `tools/list` without a discovery round trip.
+
+- `collection` takes a label or an id, case-insensitively. The first configured entry
+  is the default for read-only tools.
+- `vault_store` **must** name a collection once there are several: writing to the
+  wrong one is silent and expensive.
+- The console shows a chip per collection on every request, and clone lands in the
+  collection the request came from.
+- This is not isolation: every collection shares the one credentials pair the gate
+  holds. Least privilege per collection means one gate account per collection.
 
 Notes that save time:
 
@@ -229,9 +265,12 @@ Notes that save time:
 
 ## Approving: console, push, or link
 
-**Console** — `http://<host>:3201/ui` (internal listener only), Basic auth with
-`UI_USER`/`UI_PASS`. Pending requests, the candidate items, the agent's reason, and a
-history table. Three buttons per request, same signed links the notifications use.
+**Console** — `http://<host>:3201/ui` (internal listener only). The first visit asks you
+to create the console account (`/ui/init`); after that you log in with a signed session
+cookie, not a browser Basic dialog. Forgot it? `/ui/reset` needs the current password
+plus the word 重置 — rotate it there instead of editing files. Pending requests, the
+candidate items, the agent's reason, live countdowns and a history table; three buttons
+per request, the same signed links the notifications use.
 
 **Push** — one command, then one tap:
 
@@ -241,8 +280,12 @@ docker compose exec warden-gate warden-gate --gen-vapid
 ```
 
 Open `/ui` over the LAN and install it as a PWA (iOS: Share → Add to Home Screen —
-Web Push only works from an installed app), then press **Enable push**. From then on
-every pending request produces `{title, body, request_id, url}` on all subscriptions.
+Web Push only works from an installed app), then press **开启推送**. The push panel
+opens itself on the first visit so that button is one tap away, and it tells you when
+the page is not running as an installed app yet. From then on every pending request
+produces `{title, body, request_id, url}` on all subscriptions, and a test button in
+`/ui/devices` tells you whether Apple/Google actually accepted the delivery
+(`sent: 0` with an error is not success, and the UI no longer pretends otherwise).
 Dead subscriptions (404/410) are dropped automatically; a failed push never blocks the
 request — it still sits in `/ui`.
 
@@ -287,9 +330,14 @@ phone only and `/ui` shows where the decision came from
 `rotate` issues a new topic and makes the old links useless, and deleting
 `NTFY_TOPIC` disables the channel for everybody.
 
-The console is Pico.css + Alpine.js, served from the binary under `/assets/*`:
-no CDN, no build step, no JavaScript framework to maintain, and it still renders
-on a phone that is off the VPN (the `/approve` pages are public and signed).
+The console is one hand-written design system: `rust/static/app.css` (tokens, dark and
+light, 44 px touch targets, `prefers-reduced-motion`), `rust/static/app.js` and
+`theme.js`, and askama templates in `rust/templates/` that the binary compiles in. No CDN,
+no framework, no front-end build step — change a `.html` file, `make build`, done.
+`/ui/kit` is the component gallery every class shows up in, and a unit test fails the
+build if a template uses a class the stylesheet does not define. It renders on a phone
+that is off the VPN because the `/approve` pages are public and signed.
+See [docs/ui.md](docs/ui.md).
 
 ## Choosing an auth mode
 
@@ -321,7 +369,7 @@ environment variable.
 | Listener | Default | Routes |
 | --- | --- | --- |
 | public `PORT` | `3200` | `/mcp`, `/sse`, `/approve`, `/healthz`, `/sw.js`, `/manifest.webmanifest`, `/icon.svg` |
-| internal `GATE_INTERNAL_PORT` | `3201` | `/token`, `/ui`, `/ui/approve`, `/ui/push.js`, `/push/*`, `/healthz`, `/debug/*` (only with `GATE_DEBUG=1`) |
+| internal `GATE_INTERNAL_PORT` | `3201` | `/setup`, `/token`, `/ui`, `/ui/init`, `/ui/reset`, `/ui/authorize`, `/ui/devices`, `/ui/approve`, `/ui/push.js`, `/push/*`, `/healthz`, `/debug/*` (only with `GATE_DEBUG=1`) |
 
 The public listener does not even define `/token` or `/ui` — they answer `404` there,
 which is one less allow-list to get wrong. The internal listener should be bound to
@@ -359,8 +407,10 @@ docker compose down                             # stop (state lives in the volum
 ```
 
 - **State**: `GATE_DB` (`/data/requests.jsonl`) and `PUSH_SUBS_FILE`
-  (`/data/push_subs.jsonl`). Both are append-only JSON lines — back them up, or delete
-  the volume to reset.
+  (`/data/push_subs.jsonl`) are append-only JSON lines; `/data/devices.jsonl` holds the
+  device registry and `/data/setup.json` (0600) holds what the wizard collected. Back
+  them up, or delete the volume to reset. `/ui/reset` does the same thing with a UI and
+  keeps a `setup.json.bak-<ts>` of the previous values.
 - **Rotate** the API key or master password: edit `.env`, `docker compose up -d
   --force-recreate`. Rotate `APPROVE_SECRET` to invalidate every outstanding link.
 - **Rotate** `GATE_TOKEN` to revoke every agent at once.
@@ -382,6 +432,12 @@ docker compose down                             # stop (state lives in the volum
 | ntfy never arrives | `NTFY_TOPIC` empty, phone not subscribed to that exact topic, or the topic was rotated |
 | container exits 139 immediately | duplicate route registration from a bad merge; upgrade, and check `docker logs` for `Overlapping method route` |
 | `/ui` 404 on 3200 | by design — the console lives on the internal port |
+| `/ui` 503 with 「还差一步」 | the wizard has not bound a vault yet — open `/setup` |
+| wizard says `mac mismatch` | master password is wrong (or has leading/trailing spaces) |
+| wizard says `2fa` | the account has two-step verification — use its API key |
+| wizard says `/setup` needs a token | you are coming from outside the LAN; token is in `/data/setup-token.txt` |
+| `409 这条审批已经过期` | the 15-minute link expired; ask the agent again |
+| push test says `sent: 0` | the subscription is dead (404/410) — re-enable push on the phone |
 
 Longer list with actual error strings: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
@@ -389,10 +445,13 @@ Longer list with actual error strings: [`docs/troubleshooting.md`](docs/troubles
 
 ```
 rust/src/        the server: crypto, bw client, approval store, mcp, oauth, push
+rust/templates/  askama pages (layout, login, init, reset, notice, console, devices, setup, kit)
+rust/static/     app.css, app.js, theme.js, PWA icons — served by the binary
 deploy/nginx/    vhost example + snippet
-docs/            architecture, api, deployment, security-model, troubleshooting
+docs/            architecture, api, deployment, security-model, ui, troubleshooting
 legacy/          the Python broker, kept as the reference for the semantics
 scripts/e2e.sh   end-to-end script against a live gate
+scripts/flows.sh black-box console/wizard/approval suite (make flows)
 tools/           dev helpers (fake IdP, push smoke test, source packaging)
 ```
 
@@ -400,12 +459,22 @@ tools/           dev helpers (fake IdP, push smoke test, source packaging)
 
 ```bash
 make build     # cargo build (debug)
-make test      # cargo test — 15 tests
+make test      # cargo test — 66 tests
+make flows     # black-box console/wizard/approval suite (needs docker)
 make check     # cargo check --all-targets
 make fmt       # cargo fmt
 make image     # docker build, multi-stage, ~91 MB final image
+make publish   # REPO=you/warden-gate — guarded push (DRY=1 to preview)
 make test-legacy
 ```
+
+The image is safe to publish: the runtime stage is one static-ish binary on
+`debian-slim`, runs as uid 10001, and carries no state. `scripts/publish.sh`
+verifies that before tagging (empty `/data`, no credentials in `ENV`, no
+`setup.json`/`*.jsonl` anywhere) — see
+[Publishing your own image](docs/deployment.md#publishing-your-own-image). The
+`docker` workflow builds `amd64`+`arm64` on a `v*` tag and smoke-tests the pushed
+image.
 
 CI runs `fmt --check`, `clippy -D warnings`, `cargo test` on Linux/macOS/Windows, the
 legacy Python suite on 3.11–3.13, a secret scan, and a container smoke test.
@@ -422,16 +491,29 @@ the 27 original tests were written against. It needs
 - One-shot grants expire (600 s) and are burned on first redeem.
 - Signed links expire (900 s), are single-use, and fail closed on a bad HMAC.
 - No secret is written to disk; the ledger stores ids, names and status — never passwords.
-- `/ui` is Basic auth + LAN-only by convention; `/mcp` belongs behind your IdP.
+- The console session is an HMAC-signed cookie (12 h by default, `GATE_SESSION_HOURS`
+  to change it); Basic auth still works for scripts. Logging out clears the cookie —
+  revoke every session by rotating `APPROVE_SECRET`.
+- `/setup` is LAN-only without a token and token-gated from anywhere else; the console
+  account, the vault credentials and the reset switches all live in `setup.json` (0600).
+- `/ui/reset` needs the current console password **and** the confirmation word, keeps a
+  timestamped backup, and cannot be reached without a session — the vault reset is the
+  only action that touches `/data`.
 - No delete tools. Deleting is a human job in the web vault.
 
 Trust boundaries and the threat list: [`docs/security-model.md`](docs/security-model.md).
 
 ## Status
 
-`0.4.1` — the Rust server is the product. Approval push (RFC 8291 + VAPID), the console
-PWA, a shared-token mode that needs no identity provider, and a hardened public
-`/healthz` are in. Breaking changes are allowed until `1.0`.
+`0.5.0` — the Rust server is the product. Approval push (RFC 8291 + VAPID), the console
+PWA with a self-serve account and a first-run wizard, three vault-auth modes
+(`account` / `key` / `manual`), a shared-token mode that needs no identity provider,
+and a hardened public `/healthz` are in. Breaking changes are allowed until `1.0`.
+
+`auth_mode = "device"` (the gate becomes a Vaultwarden trusted device and holds no
+long-lived secret at all) is designed and probed, but blocked on two unmerged upstream
+PRs — `/healthz` reports `passwordless.supported`, and `docs/passwordless.md` has the
+plan.
 
 Roadmap: [`docs/roadmap.md`](docs/roadmap.md).
 

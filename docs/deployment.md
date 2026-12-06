@@ -19,16 +19,19 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Fill in `BW_HOST`, `BW_EMAIL`, `BW_PASSWORD`, `BW_CLIENTID`, `BW_CLIENTSECRET`,
-`ORG_ID`, `COLLECTION_ID`, `UI_USER`, `UI_PASS`, `APPROVE_SECRET`, `PUBLIC_BASE`.
+Fill in `BW_HOST`, `ORG_ID`, `COLLECTION_ID`, `APPROVE_SECRET`, `PUBLIC_BASE` — then open
+`/setup` on the internal listener and let the wizard collect the account (`BW_EMAIL`,
+`BW_PASSWORD`, API key, console password). Accounts with 2FA need `BW_CLIENTID` /
+`BW_CLIENTSECRET`; `BW_EMAIL`/`BW_PASSWORD` alone cannot log in unattended.
 
 Optional but recommended: `GATE_INTERNAL_PORT=3201` plus the four `OIDC_*`
 values. With both set the gate checks bearer tokens itself and mints them on the
 internal listener; without them it stays in `edge` mode (the proxy authenticates).
 
 `PUBLIC_BASE` must be the externally reachable origin — the approval links are
-built from it. `APPROVE_SECRET` and `UI_PASS` should differ and both should be
-random (`openssl rand -hex 24`).
+built from it. `APPROVE_SECRET` should be random (`openssl rand -hex 24`); the console
+password is chosen at `/ui/init` and stored hashed-proof in `setup.json` (0600), so it
+never needs to live in `.env`.
 
 ## 3. Run
 
@@ -76,7 +79,7 @@ Two server blocks, one name, two ports — the public one carries `/mcp` and the
 # Public surface. Safe to expose: /mcp verifies a bearer token, /approve a signature.
 server {
     listen 443 ssl;
-    server_name warden-warden-gate.example.com;
+    server_name warden-gate.example.com;
 
     resolver 127.0.0.11 valid=10s ipv6=off;
     set $gate_public http://warden-gate:3200;
@@ -98,7 +101,7 @@ server {
 # the separate port is the braces.
 server {
     listen 8443 ssl;
-    server_name warden-warden-gate.example.com;
+    server_name warden-gate.example.com;
 
     resolver 127.0.0.11 valid=10s ipv6=off;
     set $gate_internal http://warden-gate:3201;
@@ -129,7 +132,7 @@ Leave `proxy_buffering off` in either option so streamed MCP frames are not held
 1. `curl -s localhost:3200/healthz` → `session: true`.
 2. Create a throwaway login in the collection with `vault_store`, read it back
    with `vault_search` + `vault_get`, then delete it in the web vault.
-3. Trigger a personal-vault request, open `/ui` with `UI_USER`/`UI_PASS`, approve
+3. Trigger a personal-vault request, open `/ui` (first visit creates the account), approve
    **use once**, then `vault_redeem` and confirm the second redeem is refused.
 4. Approve **clone** for another item and confirm `vault_search` now finds it.
 5. Tail the ledger: `tail -f data/requests.jsonl` — ids and names only, no secrets.
@@ -140,6 +143,40 @@ Leave `proxy_buffering off` in either option so streamed MCP frames are not held
 - Rollback: `docker compose down && git checkout <tag> && docker compose up -d --build`;
   the ledger volume is forward-compatible (one JSON object per line).
 - Reset the ledger: stop the container, truncate `requests.jsonl`, start again.
+
+## Publishing your own image
+
+The published image is the same multi-stage build you run locally — the runtime
+stage copies one binary and nothing else, so there is no state to leak. Two ways
+to ship it:
+
+**Locally (a registry login is all you need):**
+
+```bash
+docker compose build
+REPO=yourname/warden-gate ./scripts/publish.sh --dry-run   # shows the checks
+REPO=yourname/warden-gate ./scripts/publish.sh             # tags + pushes
+```
+
+`scripts/publish.sh` refuses to push when the image would embarrass you:
+
+| check | why |
+| --- | --- |
+| `/data` must be empty inside the image | a `docker commit` of a running gate bakes in `setup.json` (master password in `account` mode) and the request ledger |
+| no `APPROVE_SECRET` / `BW_PASSWORD` / `UI_PASS` / `GATE_USER_KEY` in the image config | `ENV` is visible in every registry page |
+| no `setup.json` / `*.jsonl` / `.env` anywhere in the filesystem | belt and braces against a bad COPY |
+| the image must run as a non-root user | otherwise the volume needs root and the publish is a liability |
+
+**In CI:** `.github/workflows/docker.yml` builds `linux/amd64` + `linux/arm64`
+on a `v*` tag and pushes to Docker Hub, then pulls the pushed image back and
+waits for `/healthz` before calling it done. Set `DOCKERHUB_USERNAME` and
+`DOCKERHUB_TOKEN` (an access token with read/write scope, not the password) as
+repository secrets; without them the workflow still builds both platforms but
+does not push.
+
+Tag semantics: `v0.5.0` must equal `version` in `rust/Cargo.toml` (the workflow
+fails otherwise), and `latest` follows the newest tag. Pullers should pin the
+version — `latest` moves.
 
 ## Running without Docker
 

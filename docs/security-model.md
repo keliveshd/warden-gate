@@ -63,7 +63,12 @@ audit row that records what was granted.
 - [ ] `/mcp` behind your IdP; verify a token issued to a different client is rejected.
 - [ ] `/ui` and `/push/*` restricted to LAN/VPN (`allow`/`deny` in nginx).
 - [ ] `3005` not published on the host; only the internal docker network.
-- [ ] `UI_PASS` and `APPROVE_SECRET` are long random strings; `.env` is `chmod 600`.
+- [ ] `APPROVE_SECRET` is a long random string and `.env` is `chmod 600`; the console
+      password lives in `setup.json` (0600) and is set at `/ui/init`.
+- [ ] `GATE_LOGIN_REQUIRE_INTERNAL=1` (the default) so a stolen console password still
+      needs a network path to the IdP host.
+- [ ] `GATE_SESSION_HOURS` is short enough for your taste; rotate `APPROVE_SECRET` to
+      invalidate every outstanding session and approval link at once.
 - [ ] VAPID private key generated locally, never committed.
 - [ ] Rotate `APPROVE_SECRET` on a schedule; old links die with it.
 - [ ] Rate-limit `/approve` (the gate's signature check is cheap, but log noise is not).

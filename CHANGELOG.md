@@ -1,54 +1,114 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0] — 2026-12-06
 
 ### Added
-- Screenshots in both READMEs (docs/images/): the approval console, the device
-  binding page and the phone approval page. They are generated from synthetic
-  ledger data (	ools/seed_screenshots.py + 	ools/shoot.js), so no real
-  hostname, item or device appears in the repository.
-- **ntfy approval channel** (`NTFY_URL` / `NTFY_TOPIC` / `NTFY_TOKEN`). The gate
-  publishes each pending request to an ntfy topic; the phone receives it over
-  cellular with no VPN, and the notification's three buttons (Use once / Clone /
-  Deny) are the usual signed, single-use `/approve` links. This is the first
-  notification path that needs neither an installed PWA nor inbound
-  reachability of the console.
-### Changed
-- **The IdP binding is now plain OIDC.** Set `OIDC_ISSUER` and the gate reads
-  `<issuer>/.well-known/openid-configuration`, so Keycloak, Authentik, Zitadel,
-  Kanidm, Auth0, Entra and Rauthy all work with the same three variables; the two
-  `OIDC_*` endpoint variables remain for providers without discovery. `RAUTHY_*`
-  is still accepted as a fallback so an existing `.env` keeps working. A failed
-  discovery now reports `auth.mode = "broken"` and answers 503 on `/mcp` instead
-  of degrading to no auth.
-- Approval notifications now carry **why** the agent is asking, not just which item:
-  Web Push bodies read `mcp wants prod-db — 迁移前的一致性校验`, ntfy puts the reason on a
-  second line, and the phone's `/approve` page prints it under the status. Reasons are
-  flattened to one line and capped at 60 (push) / 90 (ntfy) characters.
-- `/healthz` reports `ntfy: {enabled, topic}` next to `push`.
+- **Multiple collections per organization** (`COLLECTIONS="<uuid>:<label>,…"`).
+  First entry is the default for read-only tools; MCP tools take an optional
+  `collection` argument (label or id) and the tool descriptions name the
+  configured labels, so `tools/list` doubles as discovery. `vault_store` must
+  name a collection once there are several. Requests record the collection they
+  were filed against and clone lands back there. The wizard offers a checklist
+  instead of a single select; rows written before 0.5 read back as "the only
+  collection that existed then" — `requests.jsonl` is not migrated.
+- 61 unit tests / 98 black-box flows.
+- **Console accounts.** First visit lands on `/ui/init`, the operator picks the
+  user and password there, and the result is stored as `ui_user` / `ui_pass` in
+  `setup.json` (0600, atomic write, `.bak-<ts>` on every change). The session is
+  an HMAC-SHA256 cookie (`wg_session`, `HttpOnly`, `SameSite=Lax`, `Secure`),
+  lifetime from `GATE_SESSION_HOURS` (default 12). `Basic` still works for curl.
+- **First-run wizard** (`/setup`) that binds the vault from the browser:
+  `BW_HOST`, account email, master password *or* API key, the organisation and
+  the collection (with a probe that lists collections the credential can see).
+  On the LAN the page needs no token; from outside it requires the token printed
+  at startup, which is also written to `/data/setup-token.txt` so a headless
+  install does not need `docker logs | grep`.
+- **Three credential modes** (`GATE_AUTH_MODE`, also chosen in the wizard):
+  `account` (master password on disk), `key` (only the 64-byte derived user key,
+  `GATE_USER_KEY`), `manual` (nothing on disk — the run is authorized from
+  `/ui/authorize` and lives in memory until restart).
+- **Login gate** (`GATE_LOGIN_PROBE`, defaults to the OIDC issuer's host:port):
+  no session is handed out unless the probe is reachable, so "prove you are
+  inside once, then use the session from anywhere" is the supported shape.
+- **Conditional reset** (`/ui/reset`): reset the console account, the vault
+  binding, or both, behind the current password plus a typed `重置`; every reset
+  is backed up and audited in the log.
+- **Web Push as a first-class device.** `/push/subscribe` now registers the
+  device (`kind: "push"`, platform sniffed from the UA), `/ui/devices` lists it
+  next to the ntfy phones, and each row has "test push" and "revoke" (revoking a
+  push device also drops the subscription, so it actually stops receiving).
+- **Passwordless capability probe.** At login the gate asks Vaultwarden whether
+  the trusted-device endpoints exist; `/healthz` reports
+  `passwordless: {supported: [...]}`. Nothing can use it yet — the upstream PRs
+  are unmerged — but the console can now say *why* device mode is unavailable.
+- `scripts/flows.sh` + `docs/testing.md`: an 85-assertion black-box suite over
+  three containers (fresh, configured, login-gated) covering the wizard, login,
+  cookie tampering, approvals (single use, replay, forged signature, expiry),
+  device management, push reporting and console/reset, plus the manual recipes
+  the suite cannot replace (live vault, Apple push, TLS).
 
-- **Per-device binding.** `/ui/devices` mints one ntfy topic per phone
-  (`wg-<name>-<8hex>`), shows a QR code with the `ntfy://` deep link, and can
-  revoke or rotate a device. Requests remember the device they were sent to, so
-  notifications no longer fan out to every subscriber, and the ledger records
-  `decided_by = ntfy:<name>`.
-- **Console rebuilt on Pico.css + Alpine.js**, both vendored into the binary and
-  served from `/assets/*` — no CDN, no bundler, no hand-written CSS framework.
-  `/ui`, `/ui/devices` and the public `/approve` pages share the same styling.
-- `/healthz` reports `devices: {active, total, source}`.
-
 ### Changed
-- README (both languages) rewritten as a usage guide: prerequisites table,
-  10-minute quick start, client configuration for Claude Code / JSON-configured
-  clients / Cherry Studio / raw curl, a full request→approve→redeem walkthrough
-  with real payloads, per-tool parameter and return shapes, operations
-  (rotation, backup, health), and a symptom→cause troubleshooting table.
-- `docs/rust-server.md` caught up with 0.4.x: complete configuration tables
-  (gate, authentication, push, vault), the real startup log lines, the state
-  files on disk, and the journal of Bitwarden/axum pitfalls.
-- `docs/deployment.md`: corrected the `/healthz` sample (`auth.mode` is `idp`,
-  not `bearer`), `open` instead of `edge` for the proxy-authenticates mode, and
-  `--gen-vapid` via `docker compose run --rm --no-deps warden-gate`.
+- **The console is templated, not string-built.** Pages moved out of
+  `format!` calls in `rust/src/console.rs` (2352 lines) into askama templates under
+  `rust/templates/` (`layout`, `login`, `init`, `reset`, `notice`, `kit`); the stylesheet
+  and scripts moved out of the binary into `rust/static/app.css`, `app.js`, `theme.js`,
+  served at stable URLs so a browser can cache them. A page is now `1567 B` of HTML
+  instead of ~15 KB with the CSS inlined. Askama compiles the templates, so a typo is a
+  build error. `docs/ui.md` explains the three-file split and how to add a page.
+- **The wizard is five steps instead of one long form**: 选方案 → 连接 → 范围 → 对外地址 →
+  确认. Each step validates what it owns and focuses the offending field, the progress bar
+  marks done/current/not-yet, and a successful "测试连接" advances by itself instead of
+  leaving you to find the next button.
+- **The wizard shows only what the chosen scheme needs**: the side-by-side table is gone
+  (it made people read three columns to answer one question), and each of the three
+  schemes now explains itself where you pick it. Fields follow the choice — 临时授权 hides
+  the password entirely, 只保存派生密钥 always shows the API key pair, 专用账号 shows it
+  only after you tick "this account has 2FA", and the answer to "what do I need to
+  prepare" is one line under the radio group instead of a table cell.
+- **The approval board and device page are templates too**, closing the loop started
+  above: `console.html` and `devices.html` take `Vec<Card>` / `Vec<HistRow>` / `Vec<DevRow>`
+  built in the handler, so a row variant is a `{% if %}` instead of a `format!` inside a
+  loop. The first-run wizard followed: `setup.html` + `static/setup.js`, with the values
+  it needs on `data-*` attributes so no page carries inline `<script>` any more.
+- **`/ui/kit`**: a component gallery where every class in the stylesheet appears once, so
+  a visual change can be judged on one page. `templates::drift_tests` renders each
+  template, collects the classes it emits and fails the build if one has no CSS rule.
+- **Dead front-end code removed**: `static/pico.min.css`, `static/alpine.min.js` and
+  their handlers/routes were still compiled into the image and referenced by the
+  `/approve` page; that page now uses the same design system as everything else.
+- **One hand-written design system instead of Pico.css + Alpine.js.** All console
+  and public pages share `console::CSS` (dark by default, `[data-theme=light]`,
+  `prefers-color-scheme`, 44px touch targets, `prefers-reduced-motion`) and a
+  single inline script for theme, copy-to-clipboard and the confirm dialog. No
+  CDN, no framework, no build step — and no `/assets/pico.css`.
+- Approval cards are real cards with a live countdown (`data-exp`), a native
+  `<dialog>` for clone/deny instead of `confirm()`, and an empty state; expired
+  requests are settled to `expired` before rendering, so no dead buttons.
+- **Every failure is a page, not a sentence.** `request is already expired`
+  became `/approve` → 409 with "这条审批已经过期" and buttons back to the console;
+  `missing` is 404, `vanished` 410, `clone_failed` 409 — all with the same shell.
+- `/ui` and `/ui/devices` moved to the same layout primitives; the device table
+  shows channel, endpoint host, status and last error, and the empty state
+  explains how to add one.
+- Both READMEs and the six documents under `docs/` caught up with the console,
+  the wizard, the three modes, the push behaviour and the new state files.
+
+### Fixed
+- **`auth_mode = "manual"` never left the setup state**: `needs_setup()` demanded
+  a non-empty email unconditionally, so a manual-mode install answered 503 on
+  `/ui` and `/mcp` forever. Only `account` and `key` require the email plus a
+  password or user key now.
+- **Push was silently broken against HTTPS endpoints**: `ureq` is built with
+  `default-features = false`, so `send_one` had no TLS backend and every send to
+  `web.push.apple.com` failed locally with `Unknown Scheme`. The agent now
+  installs `native_tls` explicitly, and `/push/test` reports
+  `sent` / `dropped` / `errors` instead of claiming success.
+- **Bitwarden login hash**: the modern `PBKDF2(HKDF-Expand(master,"auth",32))`
+  formula is tried first and the legacy `PBKDF2(master)` is kept as a fallback,
+  because Vaultwarden 1.37 still validates the latter. Accounts with 2FA get a
+  message that names the provider instead of a bare `400`.
+- `setup.json` is read with `chown 10001:999` semantics in mind: the wizard and
+  the reset page now fail with a message about ownership instead of a bare 500.
 
 ## [0.4.1] — 2026-12-04
 

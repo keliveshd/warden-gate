@@ -99,9 +99,16 @@ A bind-mounted file is not a rebuild. `docker compose restart` restarts the proc
 
 ## `/ui` returns 401 with the right password
 
-`UI_PASS` is read at startup — restart the container after editing `.env`. If a
-reverse proxy terminates Basic auth in front of the gate, the gate still checks its
-own pair, so pass the credentials through or disable one of the two layers.
+The console account is stored in `setup.json` and applied the moment you save it in
+`/ui/init`, so a restart is not the fix — check that the wizard actually finished, and
+that `UI_PASS` in `.env` is not an old value that never reached the file. If a reverse
+proxy terminates Basic auth in front of the gate, the gate still checks its own pair,
+so pass the credentials through or disable one of the two layers.
+
+## `/ui` answers 503 with 「还差一步」
+
+That is the wizard gate, not an outage: `/setup` has not bound a vault yet, so `/mcp`
+answers 503 on purpose. Finish `/setup`, or check `/healthz` for `setup.needed`.
 
 ## Everything 429s after a burst of exploratory requests
 
