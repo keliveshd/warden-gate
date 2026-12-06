@@ -126,10 +126,25 @@ pub fn stretch_master_key(master: &[u8]) -> Result<SymKey> {
 }
 
 /// `masterPasswordHash` sent to the identity endpoint.
-pub fn master_password_hash(master: &[u8], password: &str) -> String {
+///
+/// Bitwarden derives it as PBKDF2-SHA256(key = HKDF-Expand(masterKey, "auth", 32),
+/// password, 1 iteration). Hashing the *unstretched* master key instead produces a
+/// value the server always rejects as "username or password is incorrect", which is
+/// why the API-key path papered over a broken password login.
+pub fn master_password_hash(auth_key: &[u8], password: &str) -> String {
     let mut out = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(master, password.as_bytes(), 1, &mut out);
+    pbkdf2::pbkdf2_hmac::<Sha256>(auth_key, password.as_bytes(), 1, &mut out);
     B64.encode(out)
+}
+
+/// HKDF-Expand(masterKey, "auth", 32) — the key the server-side hash is built from.
+pub fn stretch_auth_key(master: &[u8]) -> Result<[u8; 32]> {
+    let hk = hkdf::Hkdf::<Sha256>::from_prk(master)
+        .map_err(|_| GateError("master key too short for hkdf".into()))?;
+    let mut auth = [0u8; 32];
+    hk.expand(b"auth", &mut auth)
+        .map_err(|e| GateError(format!("hkdf auth: {e}")))?;
+    Ok(auth)
 }
 
 /// A parsed Bitwarden encrypted string.
@@ -342,6 +357,40 @@ pub fn public_key_b64(priv_key: &RsaPrivateKey) -> Result<String> {
         .to_public_key_der()
         .map_err(|e| GateError(format!("public key: {e}")))?;
     Ok(B64.encode(pem.as_bytes()))
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::{derive_master_key, master_password_hash, stretch_auth_key};
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+
+    /// Pinned against an independent implementation of the Bitwarden client
+    /// formula: PBKDF2(600k) -> HKDF("auth") -> PBKDF2(1, key=auth, salt=password).
+    #[test]
+    fn master_password_hash_matches_the_reference_formula() {
+        let master = derive_master_key("corr3ct horse", "unit@example.com", 0, 600_000, None, None)
+            .expect("master");
+        assert_eq!(B64.encode(&master), "gXFO51jaJbj4/8oUgxwRoQHwOrn47xJtS7FErb+pMKw=");
+        let auth = stretch_auth_key(&master).expect("auth");
+        assert_eq!(
+            master_password_hash(&auth, "corr3ct horse"),
+            "YJD+JlvcnhflRUCNLWZqaKgTVyfhZydjFZphzNF9fwQ="
+        );
+    }
+
+    #[test]
+    fn auth_key_is_not_the_raw_master_key() {
+        let master = derive_master_key("corr3ct horse", "unit@example.com", 0, 600_000, None, None)
+            .expect("master");
+        let auth = stretch_auth_key(&master).expect("auth");
+        assert_ne!(auth.to_vec(), master);
+        // the pre-fix bug: hashing with the raw master key gave a different value
+        assert_ne!(
+            master_password_hash(&auth, "corr3ct horse"),
+            master_password_hash(&master, "corr3ct horse")
+        );
+    }
 }
 
 #[cfg(test)]

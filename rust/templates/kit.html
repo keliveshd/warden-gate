@@ -1,0 +1,92 @@
+{% extends "layout.html" %}
+{% block title %}组件 · warden-gate{% endblock %}
+{% block main_class %}app{% endblock %}
+{% block body %}
+<div class="top">
+  <div><h1>组件与样式</h1>
+  <div class="meta">改页面前先看这一页：每个 class 都在这里出现一次，样式只在 <span class="mono">static/app.css</span> 里改。</div></div>
+  <nav class="tabs"><a href="/ui">审批台</a><a href="/ui/devices">设备</a><a class="on" href="/ui/kit">组件</a>
+  <button class="icon-btn" data-theme-toggle type="button" aria-label="切换深浅色">◐</button></nav>
+</div>
+
+<div class="sec-head"><h2>按钮</h2></div>
+<div class="card">
+  <div class="actions" style="margin:0">
+    <button class="btn" type="button">主要按钮</button>
+    <button class="btn ghost" type="button">次要</button>
+    <button class="btn danger" type="button">危险</button>
+    <a class="btn ghost" href="/ui/kit">链接样式</a>
+  </div>
+  <p class="hint"><span class="mono">.btn</span> · <span class="mono">.btn.ghost</span> · <span class="mono">.btn.danger</span> · <span class="mono">.block</span> 占满一行</p>
+</div>
+
+<div class="sec-head"><h2>徽章与状态</h2></div>
+<div class="card">
+  <span class="badge ok">完成</span>
+  <span class="badge warn">需要注意</span>
+  <span class="badge err">没法继续</span>
+  <span class="badge brand">第 1 步</span>
+  <span class="badge">普通</span>
+</div>
+
+<div class="sec-head"><h2>结果页</h2></div>
+<div class="card">
+  <div class="result-icon" style="background:var(--ok-bg);border:1px solid var(--ok-line);color:#3ddc97">✓</div>
+  <span class="badge ok">完成</span>
+  <h1 style="margin:var(--s3) 0 0">已经批准</h1>
+  <p class="sub">这就是 <span class="mono">templates/notice.html</span> 渲染出来的样子。</p>
+  <div class="actions"><a class="btn" href="/ui">回到审批台</a><a class="btn ghost" href="/ui/devices">看设备</a></div>
+</div>
+
+<div class="sec-head"><h2>表单</h2></div>
+<div class="card">
+  <label class="field"><span>文本</span><input placeholder="占位文字"></label>
+  <label class="field"><span>口令</span><input type="password" value="secret"></label>
+  <label class="field"><span>下拉</span><select><option>选项一</option><option>选项二</option></select></label>
+  <p class="hint">表单一律 label 包 input，触控目标 ≥ 44px。</p>
+  <p class="err">这是一条错误提示（.err）</p>
+</div>
+
+<div class="sec-head"><h2>表格</h2></div>
+<div class="card">
+<table class="tbl">
+  <thead><tr><th>名称</th><th>通道</th><th class="hide-sm">状态</th><th></th></tr></thead>
+  <tbody>
+    <tr><td>Pixel 9</td><td class="mono">ntfy</td><td class="hide-sm"><span class="badge ok">生效</span></td><td><button class="btn ghost" type="button">操作</button></td></tr>
+    <tr><td>iPhone · PWA</td><td class="mono">Web Push</td><td class="hide-sm"><span class="badge warn">待推送</span></td><td><button class="btn ghost" type="button">操作</button></td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="sec-head"><h2>提示与空状态</h2></div>
+<div class="notice ok">成功类提示（.notice.ok）</div>
+<div class="notice warn">警告类提示（.notice.warn）</div>
+<div class="notice">中性提示（.notice）</div>
+<div class="empty">
+  <div class="e-ico" aria-hidden="true">＋</div>
+  <strong>还没有内容</strong>
+  <p>空状态要说清「下一步做什么」，不要只写“暂无数据”。</p>
+</div>
+
+<div class="sec-head"><h2>卡片（审批行）</h2></div>
+<article class="req" data-req="demo">
+<header>
+  <div class="who"><span class="rtype" aria-hidden="true">▶</span>
+    <span class="name">GitHub PAT</span><kbd>staging-db</kbd></div>
+  <span class="left" data-exp="0">已到期</span>
+</header>
+<p class="reason">用来推送 release 的只读 PAT</p>
+<div class="acts">
+  <a class="btn" href="/ui/kit">用一次</a>
+  <button class="btn ghost" type="button">克隆</button>
+</div>
+</article>
+
+<dialog id="dlg">
+  <h2 id="dlgtitle">确认操作？</h2>
+  <p id="dlgtext">这里是二次确认的文案。</p>
+  <div class="acts"><button class="btn ghost" type="button" data-close>取消</button><button class="btn" type="button" id="dlgok">确认</button></div>
+</dialog>
+<div class="toast" id="toast">这是一条 toast</div>
+{% endblock %}
+{% block scripts %}<script src="/ui/app.js" defer></script>{% endblock %}

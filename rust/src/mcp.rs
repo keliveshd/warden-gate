@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::bw::Item;
 use crate::store::{new_id, now, Request};
-use crate::{crypto, AppState};
+use crate::{crypto, AppState, Coll};
 
 pub const TOOLS: &[(&str, &str)] = &[
     ("vault_search", "Search the approved collection. Returns names only, never secrets."),
@@ -15,19 +15,42 @@ pub const TOOLS: &[(&str, &str)] = &[
     ("vault_store", "Create a login item directly inside the approved collection."),
 ];
 
-pub fn tool_list() -> Value {
+/// Tool descriptions carry the collection labels, so an agent learns the names
+/// from `tools/list` instead of a seventh discovery tool.
+pub fn tool_list(colls: &[Coll]) -> Value {
+    let names = colls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if i == 0 {
+                format!("{} (default)", c.label)
+            } else {
+                c.label.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let described = |d: &str| format!("{d} Collections: {names}. Pass `collection` to pick one.");
     let tools: Vec<Value> = TOOLS
         .iter()
         .map(|(name, desc)| {
+            let desc = match *name {
+                "vault_search" | "vault_get" | "vault_request" | "vault_store" => described(desc),
+                _ => (*desc).to_string(),
+            };
             let schema = match *name {
                 "vault_search" => json!({
                     "type": "object",
-                    "properties": { "query": { "type": "string", "description": "Substring filter; omit to list everything." } }
+                    "properties": {
+                        "query": { "type": "string", "description": "Substring filter; omit to list everything." },
+                        "collection": { "type": "string", "description": "Collection label or id; defaults to the first one." }
+                    }
                 }),
                 "vault_get" | "vault_request" => json!({
                     "type": "object",
                     "properties": {
                         "term": { "type": "string", "description": "Item name or substring." },
+                        "collection": { "type": "string", "description": "Collection label or id; defaults to the first one." },
                         "reason": { "type": "string", "description": "Why the agent needs it (shown to the owner)." }
                     },
                     "required": ["term"]
@@ -44,7 +67,11 @@ pub fn tool_list() -> Value {
                         "username": { "type": "string" },
                         "password": { "type": "string" },
                         "uri": { "type": "string" },
-                        "notes": { "type": "string" }
+                        "notes": { "type": "string" },
+                        "collection": {
+                            "type": "string",
+                            "description": "Required when more than one collection is configured: writing to the wrong one is silent."
+                        }
                     },
                     "required": ["name", "password"]
                 }),
@@ -83,6 +110,40 @@ fn item_json(it: &Item, reveal: bool) -> Value {
     v
 }
 
+/// Resolve the `collection` argument: exact id, then label (case-insensitive),
+/// else the default. `required` refuses to guess, which only applies to writes.
+fn pick_collection<'a>(
+    st: &'a AppState,
+    args: &Value,
+    required: bool,
+) -> Result<(&'a Coll, bool), String> {
+    let given = args
+        .get("collection")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if given.is_empty() {
+        if required {
+            return Err(format!(
+                "collection is required when more than one is configured (available: {})",
+                st.cfg.coll_labels()
+            ));
+        }
+        return st
+            .cfg
+            .default_coll()
+            .map(|c| (c, true))
+            .ok_or_else(|| "no collection is configured yet; open /setup".to_string());
+    }
+    match st.cfg.find_coll(given) {
+        Some(c) => Ok((c, false)),
+        None => Err(format!(
+            "unknown collection {given:?}; available: {}",
+            st.cfg.coll_labels()
+        )),
+    }
+}
+
 pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
     let term = args
         .get("term")
@@ -97,14 +158,15 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_lowercase();
-            let items = st.collection_items()?;
+            let (coll, _) = pick_collection(st, args, false)?;
+            let items = st.collection_items(coll)?;
             let hits: Vec<Value> = items
                 .iter()
                 .filter(|i| q.is_empty() || i.name.to_lowercase().contains(&q))
                 .map(|i| item_json(i, false))
                 .collect();
             Ok(text(json!({
-                "collection": st.cfg.collection_label,
+                "collection": coll.label,
                 "count": hits.len(),
                 "results": hits,
             })))
@@ -113,7 +175,8 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             if term.is_empty() {
                 return Err("term is required".into());
             }
-            let items = st.collection_items()?;
+            let (coll, _) = pick_collection(st, args, false)?;
+            let items = st.collection_items(coll)?;
             if let Some(hit) = pick(&items, &term) {
                 return Ok(text(json!({
                     "source": "collection",
@@ -130,7 +193,8 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             let first = personal
                 .first()
                 .ok_or_else(|| "nothing matches".to_string())?;
-            let req = st.open_request(&term, args, first)?;
+            let (coll, _) = pick_collection(st, args, false)?;
+            let req = st.open_request(&term, args, first, coll)?;
             Ok(text(json!({
                 "status": "pending",
                 "request_id": req.id,
@@ -152,7 +216,8 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             let first = personal
                 .first()
                 .ok_or_else(|| "nothing matches".to_string())?;
-            let req = st.open_request(&term, args, first)?;
+            let (coll, _) = pick_collection(st, args, false)?;
+            let req = st.open_request(&term, args, first, coll)?;
             Ok(text(
                 json!({ "status": "pending", "request_id": req.id, "expires_at": req.expires_at }),
             ))
@@ -242,8 +307,14 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
                     .map(|s| s.to_string()),
                 fields: Vec::new(),
             };
-            let id = st.create_item(&item)?;
-            Ok(text(json!({ "status": "stored", "id": id, "name": name })))
+            let (coll, _) = pick_collection(st, args, st.cfg.collections.len() > 1)?;
+            let id = st.create_item(coll, &item)?;
+            Ok(text(json!({
+                "status": "stored",
+                "id": id,
+                "name": name,
+                "collection": coll.label,
+            })))
         }
         other => Err(format!("unknown tool {other}")),
     }
@@ -261,7 +332,7 @@ fn pick<'a>(items: &'a [Item], term: &str) -> Option<&'a Item> {
         })
 }
 
-pub fn make_request(term: &str, args: &Value, item: &Item, ttl: u64) -> Request {
+pub fn make_request(term: &str, args: &Value, item: &Item, coll: &Coll, ttl: u64) -> Request {
     let now_ts = now();
     Request {
         id: new_id(),
@@ -284,6 +355,8 @@ pub fn make_request(term: &str, args: &Value, item: &Item, ttl: u64) -> Request 
             .unwrap_or("mcp")
             .to_string(),
         decided_by: String::new(),
+        collection_id: coll.id.clone(),
+        collection_label: coll.label.clone(),
     }
 }
 

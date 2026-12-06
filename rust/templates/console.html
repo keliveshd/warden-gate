@@ -1,0 +1,61 @@
+{% extends "layout.html" %}
+{% block title %}warden-gate · 审批台{% endblock %}
+{% block main_class %}app{% endblock %}
+{% block body %}
+<div class="top">
+  <div><h1>审批台</h1><div class="meta">{{ label }} · {{ devices }} 台设备在线</div></div>
+  <nav class="tabs"><a href="/ui/devices">设备</a><a href="/ui/reset">设置</a><a href="/ui/logout">退出</a>
+  <button class="icon-btn" id="theme" type="button" aria-label="切换深浅色">◐</button></nav>
+</div>
+{% if !toast.is_empty() %}<div class="toast" role="status" id="toast">{{ toast }}</div>{% endif %}
+{% if !vault_ready %}
+<div class="notice warn"><b>保险库还没有授权。</b> 这一版按「每次单独临时授权」运行 —— <a href="/ui/authorize">现在临时授权一次</a>，凭据只在内存里用，不落盘、重启失效。</div>
+{% endif %}
+<section><div class="sec-head"><h2>待审批</h2><span class="badge brand">{{ n }}</span></div>
+{% for c in cards %}
+<article class="req" data-req="{{ c.id }}">
+<header>
+  <div class="who"><span class="rtype" aria-hidden="true">{{ c.icon }}</span>
+    <span class="name">{{ c.name }}</span><kbd>{{ c.term }}</kbd></div>
+  <span class="left" data-exp="{{ c.exp }}">{{ c.left }}</span>
+</header>
+<p class="reason">{% if c.reason.is_empty() %}<span class="dim">（未填写理由）</span>{% else %}{{ c.reason }}{% endif %}</p>
+<div class="acts">
+  <a class="btn" href="/approve?id={{ c.id }}&amp;mode=once&amp;{{ c.once }}">用一次</a>
+  <button class="btn ghost" type="button" data-act="clone" data-name="{{ c.name }}"
+          data-href="/approve?id={{ c.id }}&amp;mode=clone&amp;{{ c.clone }}">克隆</button>
+  <button class="btn danger" type="button" data-act="deny" data-name="{{ c.name }}"
+          data-href="/approve?id={{ c.id }}&amp;mode=deny&amp;{{ c.deny }}">拒绝</button>
+</div></article>
+{% endfor %}
+{% if cards.is_empty() %}
+<div class="empty">
+<div class="e-ico" aria-hidden="true">✓</div>
+<strong>暂无待审批</strong>
+<p>手机上的申请会出现在这里。下拉可刷新；没有设备在跑，先去 <a href="/ui/devices">设备</a> 加一台。</p>
+<a class="btn ghost" href="/ui">刷新</a>
+</div>
+{% endif %}
+</section>
+<details class="adv" id="pushwrap">
+  <summary>手机推送</summary>
+  <div class="pushbox" id="pushbox">
+    <div class="state"><span class="dot" id="pushdot"></span><span id="pushstate">检查中…</span></div>
+    <p class="dim" id="pushhint" style="margin:var(--s2) 0 0;font-size:12.5px"></p>
+    <div class="acts" style="margin-top:var(--s3)" id="pushacts"></div>
+  </div>
+</details>
+<section id="recent"><div class="sec-head"><h2>最近</h2></div>
+<table class="tbl"><thead><tr><th>条目</th><th>状态</th><th>来源</th><th class="hide-sm">时间</th></tr></thead>
+<tbody>{% for h in hist %}<tr><td>{{ h.name }}</td><td><kbd>{{ h.status }}</kbd></td><td><small>{{ h.by }}</small></td><td><small>{{ h.at }}</small></td></tr>{% endfor %}</tbody></table></section>
+<dialog id="dlg">
+  <div class="dlg-ico" aria-hidden="true">?</div>
+  <h3 id="dlgtitle">确认</h3>
+  <p id="dlgtext"></p>
+  <div class="acts"><button class="btn ghost" type="button" data-close>取消</button>
+  <button class="btn" type="button" id="dlgok">确认</button></div>
+</dialog>
+<footer><p class="footer-note">审批链接 15 分钟内有效，用过即废。</p></footer>
+{% endblock %}
+{% block scripts %}<script src="/ui/app.js" defer></script>
+<script src="/ui/push.js"></script>{% endblock %}

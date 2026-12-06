@@ -1,0 +1,31 @@
+{% extends "layout.html" %}
+{% block title %}复位初始化 · warden-gate{% endblock %}
+{% block body %}
+<div class="card">
+<div class="brandline"><span class="brandmark">W</span><b>warden-gate</b></div>
+<span class="badge err">危险操作</span>
+<h1 style="margin:var(--s3) 0 0">复位初始化</h1>
+<p class="sub">当前账号 <span class="mono">{{ user }}</span></p>
+<div class="notice warn" style="margin:var(--s4) 0 0">
+复位不可撤销。写入前会把 SETUP_FILE 备份成 <span class="mono">.bak-时间戳</span>，
+保险库里的数据不受影响。
+</div>
+<form method="post" action="/ui/reset">
+  <label class="field" for="scope"><span>复位范围</span>
+    <select id="scope" name="scope">
+      <option value="console">只复位控制台账号（重新创建用户名/口令，立刻生效）</option>
+      <option value="vault">只复位 Vault 绑定（回到 /setup 向导，需要重启）</option>
+      <option value="all">全部复位（账号 + Vault 绑定，需要重启）</option>
+    </select></label>
+  <label class="field" for="pass"><span>当前口令（校验身份）</span>
+    <input id="pass" name="pass" type="password" autocomplete="current-password" required></label>
+  <label class="field" for="word"><span>输入「重置」确认</span>
+    <input id="word" name="word" autocomplete="off" placeholder="重置" required></label>
+  <button type="submit" class="btn danger block">执行复位</button>
+  {% if show_err %}<p class="err">{{ err }}</p>{% endif %}
+</form>
+<p class="hint">复位控制台账号后当前登录立即失效，页面会跳到创建账号；
+复位 Vault 绑定只清掉 setup.json 里的凭据与组织/集合。</p>
+<div class="actions"><a class="btn ghost" href="/ui">返回控制台</a></div>
+</div>
+{% endblock %}

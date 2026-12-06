@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{% block title %}warden-gate{% endblock %}</title>
+<meta name="color-scheme" content="dark light">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0e1116">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="审批台">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/ui/app.css">
+{# Runs before first paint so the page does not flash the wrong theme. #}
+<script src="/ui/theme.js"></script>
+</head><body>
+<main class="{% block main_class %}auth{% endblock %}">{% block body %}{% endblock %}</main>
+{% block scripts %}{% endblock %}
+</body></html>

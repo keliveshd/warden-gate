@@ -1,0 +1,14 @@
+{% extends "layout.html" %}
+{% block title %}{{ title }} · warden-gate{% endblock %}
+{% block body %}
+<div class="card">
+<div class="result-icon" style="background:var(--{{ tone }}-bg);border:1px solid var(--{{ tone }}-line);color:{{ accent }}">{{ glyph }}</div>
+<span class="badge {{ badge_cls }}">{{ kind_label }}</span>
+<h1 style="margin:var(--s3) 0 0">{{ title }}</h1>
+{% if !detail.is_empty() %}<p class="sub">{{ detail }}</p>{% endif %}
+<div class="actions">
+{% for a in actions %}<a class="{{ a.cls }}" href="{{ a.href }}">{{ a.label }}</a>{% endfor %}
+</div>
+<p class="footer-note">操作可以重试；审批链接一次有效，用过即废。</p>
+</div>
+{% endblock %}

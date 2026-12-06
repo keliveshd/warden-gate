@@ -22,7 +22,16 @@ pub struct Device {
     /// permission boundary (this build has a single operator).
     #[serde(default)]
     pub owner: String,
+    /// ntfy devices: the topic name. Web Push devices: the push endpoint.
+    /// The two are told apart by `kind`, never by shape.
     pub topic: String,
+    /// `ntfy` (bound via QR/topic) or `push` (a browser PWA subscription,
+    /// which is APNs-backed on iOS 16.4+).
+    #[serde(default)]
+    pub kind: String,
+    /// Rendered machine name ("iPhone", "Android", ...) for display only.
+    #[serde(default)]
+    pub platform: String,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -39,6 +48,40 @@ pub struct Devices {
     path: PathBuf,
     rows: Mutex<Vec<Device>>,
 }
+
+impl Device {
+    /// Empty `kind` is a legacy ntfy row: those always carry a `wg-…` topic.
+    pub fn is_push(&self) -> bool {
+        self.kind == "push"
+    }
+
+    /// Short machine label ("iPhone", "Android", ...) for the console.
+    fn push_platform(ua: &str) -> String {
+        let u = ua.to_ascii_lowercase();
+        if u.contains("iphone") {
+            "iPhone"
+        } else if u.contains("ipad") {
+            "iPad"
+        } else if u.contains("android") {
+            "Android"
+        } else if u.contains("windows") {
+            "Windows"
+        } else if u.contains("mac os") {
+            "Mac"
+        } else if u.contains("linux") {
+            "Linux"
+        } else {
+            "PWA"
+        }
+        .to_string()
+    }
+
+    /// Display name for a browser subscription, e.g. `iPhone · PWA`.
+    fn push_name(ua: &str) -> String {
+        format!("{} · PWA", Self::push_platform(ua))
+    }
+}
+
 
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
@@ -141,6 +184,60 @@ impl Devices {
         self.all().into_iter().find(|d| d.id == id)
     }
 
+    /// Register (or refresh) a Web Push subscription as a first-class device.
+    /// Idempotent per endpoint, so a phone that re-subscribes keeps one row.
+    pub fn upsert_push(&self, sub: &crate::push::Subscription) -> Device {
+        let mut rows = self.rows.lock().expect("devices lock");
+        if let Some(idx) = rows.iter().position(|d| d.topic == sub.endpoint) {
+            rows[idx].name = Device::push_name(&sub.ua);
+            rows[idx].platform = Device::push_platform(&sub.ua);
+            // A fresh subscription means the device is back in service.
+            rows[idx].revoked = false;
+            rows[idx].last_error.clear();
+            let dev = rows[idx].clone();
+            self.append(&dev);
+            return dev;
+        }
+        let id = rand_hex(5);
+        let dev = Device {
+            id,
+            name: Device::push_name(&sub.ua),
+            owner: sub.ua.chars().take(120).collect(),
+            topic: sub.endpoint.clone(),
+            kind: "push".to_string(),
+            platform: Device::push_platform(&sub.ua),
+            created_at: if sub.created_at == 0 {
+                now()
+            } else {
+                sub.created_at
+            },
+            ..Default::default()
+        };
+        rows.push(dev.clone());
+        self.save(&rows);
+        dev
+    }
+
+    pub fn get_by_endpoint(&self, endpoint: &str) -> Option<Device> {
+        self.all().into_iter().find(|d| d.topic == endpoint)
+    }
+
+    pub fn remove_by_endpoint(&self, endpoint: &str) -> bool {
+        let mut rows = self.rows.lock().expect("devices lock");
+        let before = rows.len();
+        rows.retain(|d| d.topic != endpoint);
+        if rows.len() != before {
+            self.save(&rows);
+        }
+        rows.len() != before
+    }
+
+    pub fn set_err(&self, endpoint: &str, err: &str) {
+        self.replace(endpoint, |d| {
+            d.last_error = err.chars().take(180).collect();
+        });
+    }
+
     /// Bind a new device: `wg-<name>-<8 hex>`.
     pub fn add(&self, name: &str, owner: &str, prefix: &str) -> Device {
         let id = rand_hex(4);
@@ -149,6 +246,7 @@ impl Devices {
             id,
             name: name.trim().to_string(),
             owner: owner.trim().to_string(),
+            kind: "ntfy".to_string(),
             created_at: now(),
             ..Default::default()
         };
@@ -162,7 +260,7 @@ impl Devices {
 
     fn replace(&self, id: &str, f: impl FnOnce(&mut Device)) -> Option<Device> {
         let mut rows = self.rows.lock().expect("devices lock");
-        let idx = rows.iter().position(|d| d.id == id)?;
+        let idx = rows.iter().position(|d| d.id == id || d.topic == id)?;
         f(&mut rows[idx]);
         let dev = rows[idx].clone();
         self.append(&dev);
@@ -239,6 +337,56 @@ mod tests {
         assert!(back.revoked);
         assert!(back.topic.starts_with("wg-iphone-"));
         assert_eq!(d.active().len(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn sub(endpoint: &str, ua: &str) -> crate::push::Subscription {
+        crate::push::Subscription::from_web_push(endpoint, "p", "a", ua)
+    }
+
+    #[test]
+    fn push_subscription_becomes_one_device() {
+        let path = temp();
+        let d = Devices::open(&path);
+        let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X)";
+        let first = d.upsert_push(&sub("https://web.push.apple.com/abc", ua));
+        let again = d.upsert_push(&sub("https://web.push.apple.com/abc", ua));
+        assert_eq!(first.id, again.id, "same endpoint must stay one row");
+        assert_eq!(first.name, "iPhone · PWA");
+        assert_eq!(first.kind, "push");
+        assert!(first.is_push());
+        assert_eq!(d.all().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn revocation_and_endpoint_removal() {
+        let path = temp();
+        let dev = {
+            let d = Devices::open(&path);
+            let dev = d.upsert_push(&sub("https://push.example/xyz", "Android"));
+            d.revoke(&dev.id).expect("revoke");
+            dev
+        };
+        {
+            let d = Devices::open(&path);
+            assert!(d.get(&dev.id).expect("device").revoked);
+            // A fresh subscribe clears the revoked flag: the phone is back.
+            let back = d.upsert_push(&sub("https://push.example/xyz", "Android"));
+            assert!(!back.revoked);
+            assert!(d.remove_by_endpoint("https://push.example/xyz"));
+            assert!(d.all().is_empty());
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ntfy_device_is_not_push() {
+        let path = temp();
+        let d = Devices::open(&path);
+        let dev = d.add("Pixel", "", "wg");
+        assert_eq!(dev.kind, "ntfy");
+        assert!(!dev.is_push());
         let _ = std::fs::remove_file(&path);
     }
 

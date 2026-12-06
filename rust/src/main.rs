@@ -1,6 +1,7 @@
 //! warden-gate: single-binary MCP gate for Vaultwarden.
 
 mod bw;
+mod console;
 mod crypto;
 mod devices;
 mod mcp;
@@ -8,6 +9,7 @@ mod ntfy;
 mod oauth;
 mod push;
 mod store;
+mod templates;
 
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -26,8 +28,78 @@ use sha2::Sha256;
 use std::sync::Arc;
 
 use bw::{Client, Creds, Item};
+use console::console_ok;
 use crypto::Result as CResult;
 use store::{now, Request, Store};
+
+/// One collection the gate may read: the id that Vaultwarden knows, and the
+/// label humans and agents type. The first entry of `Config::collections` is the
+/// default for read-only tools.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coll {
+    pub id: String,
+    pub label: String,
+}
+
+/// Parse `COLLECTIONS="<id>:<label>,<id2>:<label2>"`, falling back to the
+/// single-collection shorthand (`COLLECTION_ID` + `COLLECTION_LABEL`).
+///
+/// Labels are the addressing key, so they must be unique and must not contain
+/// the delimiters. Ids must be unique too. An empty id is always an error; an
+/// empty input with an empty shorthand means "not configured yet", which the
+/// wizard fixes, not a parse error.
+pub fn parse_collections(
+    raw: &str,
+    shorthand_id: &str,
+    shorthand_label: &str,
+) -> std::result::Result<Vec<Coll>, String> {
+    const MAX: usize = 8;
+    let mut out: Vec<Coll> = Vec::new();
+    let raw = raw.trim();
+    if raw.is_empty() {
+        let id = shorthand_id.trim();
+        if id.is_empty() {
+            return Ok(out);
+        }
+        let label = match shorthand_label.trim() {
+            "" => "AgentSecrets".to_string(),
+            l => l.to_string(),
+        };
+        return Ok(vec![Coll { id: id.to_string(), label }]);
+    }
+    for (n, entry) in raw.split(',').enumerate() {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!("COLLECTIONS: entry {} is empty", n + 1));
+        }
+        let (id, label) = match entry.split_once(':') {
+            Some((id, label)) => (id.trim(), label.trim()),
+            None => (entry, ""),
+        };
+        if id.is_empty() {
+            return Err(format!("COLLECTIONS: entry {} has no id ({entry:?})", n + 1));
+        }
+        let label = if label.is_empty() {
+            id.chars().take(8).collect::<String>()
+        } else {
+            label.to_string()
+        };
+        if label.contains(',') || label.contains(':') {
+            return Err(format!("COLLECTIONS: label {label:?} must not contain ':' or ','"));
+        }
+        if out.iter().any(|c| c.id == id) {
+            return Err(format!("COLLECTIONS: duplicate id {id}"));
+        }
+        if out.iter().any(|c| c.label.eq_ignore_ascii_case(&label)) {
+            return Err(format!("COLLECTIONS: duplicate label {label:?}"));
+        }
+        out.push(Coll { id: id.to_string(), label });
+    }
+    if out.len() > MAX {
+        return Err(format!("COLLECTIONS: at most {MAX} entries (got {})", out.len()));
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -36,8 +108,8 @@ pub struct Config {
     pub email: String,
     pub password: String,
     pub org_id: String,
-    pub collection_id: String,
-    pub collection_label: String,
+    /// Never empty once configuration succeeds; `collections[0]` is the default.
+    pub collections: Vec<Coll>,
     pub upstream_note: String,
     pub db_path: String,
     pub gate_token: String,
@@ -47,6 +119,11 @@ pub struct Config {
     pub public_base: String,
     pub client_id: String,
     pub client_secret: String,
+    /// 64-byte vault user key (base64). When set, the runtime mints the token
+    /// with the API key and decrypts with this key instead of the password.
+    pub user_key: String,
+    /// "account" (口令落盘), "key" (只存 user key), "manual" (每次临时授权).
+    pub auth_mode: String,
     pub once_ttl: u64,
     pub request_ttl: u64,
     pub port: u16,
@@ -77,25 +154,244 @@ pub struct Config {
     pub ntfy_public: String,
     /// ntfy channel; empty `NTFY_TOPIC` disables it.
     pub ntfy: ntfy::Ntfy,
+    /// Where the first-run wizard stores what it collected. Values here win
+    /// over the environment so a wizard run does not need the file edited by
+    /// hand afterwards.
+    pub setup_path: String,
+    /// `host:port` that must be reachable before a console login is accepted
+    /// (`GATE_LOGIN_PROBE`, else the host of `OIDC_ISSUER`). `None` disables
+    /// the gate.
+    pub login_probe: Option<(String, u16)>,
+    /// `GATE_LOGIN_REQUIRE_INTERNAL=0` turns the login gate off.
+    pub login_require_internal: bool,
+    /// Console session lifetime in hours (default 12).
+    pub session_hours: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SfColl {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    label: String,
+}
+
+/// What `/setup` writes. Every field is optional: an empty string means "keep
+/// whatever the environment said", which is what lets the wizard collect only
+/// the handful of values a first run actually needs.
+#[derive(Debug, Default, Deserialize)]
+struct SetupFile {
+    #[serde(default)]
+    bw_host: String,
+    #[serde(default)]
+    bw_email: String,
+    #[serde(default)]
+    bw_password: String,
+    #[serde(default)]
+    bw_client_id: String,
+    #[serde(default)]
+    bw_client_secret: String,
+    #[serde(default)]
+    user_key_b64: String,
+    #[serde(default)]
+    auth_mode: String,
+    #[serde(default)]
+    org_id: String,
+    /// Single-collection shorthand written by installs before 0.5. Kept so an
+    /// existing `setup.json` keeps working.
+    #[serde(default)]
+    collection_id: String,
+    #[serde(default)]
+    collection_label: String,
+    /// What 0.5 writes: the full list, first entry is the default.
+    #[serde(default)]
+    collections: Vec<SfColl>,
+    #[serde(default)]
+    ui_user: String,
+    #[serde(default)]
+    ui_pass: String,
+    #[serde(default)]
+    public_base: String,
+    #[serde(default)]
+    approve_secret: String,
+    /// Set by `/ui/reset`: forget the console account even when the
+    /// environment still supplies `UI_USER`/`UI_PASS`.
+    #[serde(default)]
+    console_reset: bool,
+    /// Set by `/ui/reset`: forget the vault wiring and go back to `/setup`.
+    #[serde(default)]
+    vault_reset: bool,
+}
+
+/// `GATE_LOGIN_PROBE` wins (`host:port` or a URL); otherwise the OIDC issuer
+/// host is used, since that surface is the one that only exists on the internal
+/// network. Returns `None` when neither is usable, which disables the gate
+/// rather than locking everyone out.
+fn login_probe(explicit: &str, issuer: &str) -> Option<(String, u16)> {
+    fn split(raw: &str) -> Option<(String, u16)> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let default_port = if raw.starts_with("https://") { 443 } else { 80 };
+        let rest = raw
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() {
+            return None;
+        }
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                let port: u16 = port.parse().ok()?;
+                (!host.is_empty()).then(|| (host.to_string(), port))
+            }
+            None => Some((authority.to_string(), default_port)),
+        }
+    }
+    split(explicit).or_else(|| split(issuer))
 }
 
 impl Config {
+    pub fn default_coll(&self) -> Option<&Coll> {
+        self.collections.first()
+    }
+
+    /// Resolve an MCP argument: exact id first, then label (trimmed,
+    /// case-insensitive). Ids are accepted because an operator may paste one
+    /// from `setup.json`, but everything user-facing speaks labels.
+    pub fn find_coll(&self, key: &str) -> Option<&Coll> {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        self.collections
+            .iter()
+            .find(|c| c.id == key)
+            .or_else(|| self.collections.iter().find(|c| c.label.eq_ignore_ascii_case(key)))
+    }
+
+    /// `"team, db"` — used in tool descriptions and error messages.
+    pub fn coll_labels(&self) -> String {
+        self.collections
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// True while the console cannot work yet: the wizard is offered, the vault
+    /// session is deferred and `/mcp` answers 503 instead of pretending.
+    pub fn needs_setup(&self) -> bool {
+        // manual mode never logs in on its own: it is authorized from the
+        // console, so it needs neither an email nor a secret to be "set up".
+        let vault_ok = self.auth_mode == "manual"
+            || (!self.email.trim().is_empty()
+                && (!self.password.trim().is_empty() || !self.user_key.trim().is_empty()));
+        !vault_ok
+            || self.org_id.trim().is_empty()
+            || self.collections.is_empty()
+            || self.approve_secret == "change-me-too"
+    }
+
+    fn with_setup_file(mut self) -> Self {
+        let raw = match std::fs::read_to_string(&self.setup_path) {
+            Ok(r) => r,
+            Err(_) => return self,
+        };
+        let f: SetupFile = match serde_json::from_str(&raw) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("setup file {} is not valid JSON: {e}", self.setup_path);
+                return self;
+            }
+        };
+        fn take(dst: &mut String, v: &str) {
+            let v = v.trim();
+            if !v.is_empty() {
+                *dst = v.to_string();
+            }
+        }
+        take(&mut self.base_url, &f.bw_host);
+        take(&mut self.email, &f.bw_email);
+        take(&mut self.password, &f.bw_password);
+        take(&mut self.client_id, &f.bw_client_id);
+        take(&mut self.client_secret, &f.bw_client_secret);
+        take(&mut self.user_key, &f.user_key_b64);
+        take(&mut self.auth_mode, &f.auth_mode);
+        take(&mut self.org_id, &f.org_id);
+        if !f.collections.is_empty() {
+            let mut list: Vec<Coll> = Vec::new();
+            for c in &f.collections {
+                let id = c.id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let label = match c.label.trim() {
+                    "" => id.chars().take(8).collect::<String>(),
+                    l => l.to_string(),
+                };
+                list.push(Coll { id: id.to_string(), label });
+            }
+            if !list.is_empty() {
+                self.collections = list;
+            }
+        } else if !f.collection_id.trim().is_empty() {
+            let label = match f.collection_label.trim() {
+                "" => "AgentSecrets".to_string(),
+                l => l.to_string(),
+            };
+            self.collections = vec![Coll {
+                id: f.collection_id.trim().to_string(),
+                label,
+            }];
+        }
+        take(&mut self.ui_user, &f.ui_user);
+        take(&mut self.ui_pass, &f.ui_pass);
+        take(&mut self.public_base, &f.public_base);
+        take(&mut self.approve_secret, &f.approve_secret);
+        if f.console_reset {
+            self.ui_user.clear();
+            self.ui_pass.clear();
+        }
+        if f.vault_reset {
+            self.email.clear();
+            self.password.clear();
+            self.client_id.clear();
+            self.client_secret.clear();
+            self.org_id.clear();
+            self.collections.clear();
+        }
+        self
+    }
+
     fn from_env() -> Self {
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
-        Self {
+        let cfg = Self {
             base_url: env("BW_HOST", "http://vaultwarden:80"),
             email: env("BW_EMAIL", ""),
             password: env("BW_PASSWORD", ""),
             client_id: env("BW_CLIENTID", ""),
             client_secret: env("BW_CLIENTSECRET", ""),
+            user_key: env("GATE_USER_KEY", ""),
+            auth_mode: env("GATE_AUTH_MODE", ""),
             org_id: env("ORG_ID", ""),
-            collection_id: env("COLLECTION_ID", ""),
-            collection_label: env("COLLECTION_LABEL", "AgentSecrets"),
+            collections: parse_collections(
+                &env("COLLECTIONS", ""),
+                &env("COLLECTION_ID", ""),
+                &env("COLLECTION_LABEL", "AgentSecrets"),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("config error: {e}");
+                std::process::exit(2);
+            }),
             upstream_note: env("UPSTREAM_NOTE", ""),
             db_path: env("GATE_DB", "/data/requests.jsonl"),
             gate_token: env("GATE_TOKEN", ""),
             ui_user: env("UI_USER", "owner"),
-            ui_pass: env("UI_PASS", "change-me"),
+            // Empty by default: the console account is claimed from /ui/init
+            // on first use instead of shipping a password everyone knows.
+            ui_pass: env("UI_PASS", ""),
             approve_secret: env("APPROVE_SECRET", "change-me-too"),
             public_base: env("PUBLIC_BASE", "http://localhost:3200"),
             once_ttl: env("ONCE_TTL_SECONDS", "600").parse().unwrap_or(600),
@@ -125,7 +421,18 @@ impl Config {
                 env("GATE_TLS_INSECURE", "") == "1",
             ),
             debug: env("GATE_DEBUG", "") == "1",
-        }
+            setup_path: env("SETUP_FILE", "/data/setup.json"),
+            login_probe: login_probe(
+                &env("GATE_LOGIN_PROBE", ""),
+                &env("OIDC_ISSUER", &env("RAUTHY_ISSUER", "")),
+            ),
+            login_require_internal: !matches!(
+                env("GATE_LOGIN_REQUIRE_INTERNAL", "1").as_str(),
+                "0" | "false" | "off" | "no"
+            ),
+            session_hours: env("GATE_SESSION_HOURS", "12").parse().unwrap_or(12),
+        };
+        cfg.with_setup_file()
     }
 }
 
@@ -140,17 +447,38 @@ pub struct AppState {
     pub push: push::Pusher,
     pub ntfy: ntfy::Ntfy,
     pub devices: std::sync::Arc<devices::Devices>,
+    /// One-time token for `/setup`; printed at boot, empty once configured.
+    pub setup_token: String,
+    /// Console account claimed from `/ui/init` (or reset to empty by
+    /// `/ui/reset`). `None` means "whatever the configuration says".
+    pub admin: Mutex<Option<(String, String)>>,
+    /// Capabilities probed once at startup (see `bw::Client::capabilities`);
+    /// reported by /healthz so operators can tell "not merged upstream" from
+    /// "merged but misconfigured".
+    pub caps: Mutex<Vec<String>>,
     user_id: Mutex<String>,
 }
 
 impl AppState {
     fn new(cfg: Config) -> Self {
+        let setup_token = if cfg.needs_setup() {
+            use rand::RngCore;
+            let mut b = [0u8; 4];
+            rand::thread_rng().fill_bytes(&mut b);
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        } else {
+            String::new()
+        };
         let client = Client::new(Creds {
             base: cfg.base_url.clone(),
             email: cfg.email.clone(),
             password: cfg.password.clone(),
             client_id: cfg.client_id.clone(),
             client_secret: cfg.client_secret.clone(),
+            // Runtime logins must work unattended, so no one-time code here: an
+            // account with 2FA needs an API key at runtime.
+            two_factor: String::new(),
+            two_factor_provider: 0,
         });
         let store = Store::open(&cfg.db_path);
         // Authentication by bearer token is only enforced when an IdP is
@@ -218,8 +546,21 @@ impl AppState {
             store,
             oauth,
             auth_error,
+            setup_token,
+            admin: Mutex::new(None),
+            caps: Mutex::new(Vec::new()),
             user_id: Mutex::new(String::new()),
         }
+    }
+
+    /// (user, password) currently valid for the console. The `/ui/init` and
+    /// `/ui/reset` flows write straight into the mutex so the change is live
+    /// while the on-disk copy is what survives a restart.
+    pub(crate) fn admin_creds(&self) -> (String, String) {
+        if let Some((u, p)) = self.admin.lock().expect("admin lock").clone() {
+            return (u, p);
+        }
+        (self.cfg.ui_user.clone(), self.cfg.ui_pass.clone())
     }
 
     fn user_id(&self) -> CResult<String> {
@@ -232,9 +573,9 @@ impl AppState {
         Ok(id)
     }
 
-    pub fn collection_items(&self) -> std::result::Result<Vec<Item>, String> {
+    pub fn collection_items(&self, coll: &Coll) -> std::result::Result<Vec<Item>, String> {
         let mut c = self.client.lock().expect("client lock");
-        c.items_in_collection(&self.cfg.collection_id, &self.cfg.org_id)
+        c.items_in_collection(&coll.id, &self.cfg.org_id)
             .map_err(|e| e.to_string())
     }
 
@@ -244,10 +585,23 @@ impl AppState {
         c.personal_matches(term, &uid).map_err(|e| e.to_string())
     }
 
-    pub fn create_item(&self, item: &Item) -> std::result::Result<String, String> {
+    pub fn create_item(&self, coll: &Coll, item: &Item) -> std::result::Result<String, String> {
         let mut c = self.client.lock().expect("client lock");
-        c.create_in_collection(item, &self.cfg.collection_id, &self.cfg.org_id)
+        c.create_in_collection(item, &coll.id, &self.cfg.org_id)
             .map_err(|e| e.to_string())
+    }
+
+    /// The collection a request was filed against: the one the ledger recorded,
+    /// or the default for rows written before 0.5.
+    fn request_coll(&self, req: &Request) -> Option<Coll> {
+        if req.collection_id.trim().is_empty() {
+            return self.cfg.default_coll().cloned();
+        }
+        self.cfg
+            .collections
+            .iter()
+            .find(|c| c.id == req.collection_id)
+            .cloned()
     }
 
     pub fn open_request(
@@ -255,6 +609,7 @@ impl AppState {
         term: &str,
         args: &Value,
         item: &Item,
+        coll: &Coll,
     ) -> std::result::Result<Request, String> {
         if let Some(existing) = self.store.pending().into_iter().find(|r| r.term == term) {
             // Re-asking for something already pending should not spam every
@@ -266,7 +621,7 @@ impl AppState {
             }
             return Ok(existing);
         }
-        let req = mcp::make_request(term, args, item, self.cfg.request_ttl);
+        let req = mcp::make_request(term, args, item, coll, self.cfg.request_ttl);
         let saved = self.store.add(req);
         self.notify(&saved);
         Ok(saved)
@@ -294,11 +649,27 @@ impl AppState {
                 "url": format!("{base}/approve?id={}&mode=ask", req.id),
             });
             let pusher = self.push.clone();
+            let devices = self.devices.clone();
             std::thread::spawn(move || {
-                let (sent, dropped, errors) = pusher.broadcast(&payload);
+                let report = pusher.broadcast_detailed(&payload);
+                let mut sent = 0usize;
+                let mut problems: Vec<String> = Vec::new();
+                for (endpoint, ok, err) in &report {
+                    if *ok {
+                        sent += 1;
+                    } else if !err.is_empty() {
+                        problems.push(err.clone());
+                    }
+                    if !endpoint.is_empty() {
+                        if let Some(dev) = devices.get_by_endpoint(endpoint) {
+                            devices.touch(&dev.id, *ok, err);
+                        }
+                    }
+                }
                 eprintln!(
-                    "push: sent={sent} dropped={dropped} errors={}",
-                    errors.join("; ")
+                    "push: sent={sent} devices={} problems={}",
+                    report.len(),
+                    problems.join("; ")
                 );
             });
         }
@@ -359,10 +730,10 @@ impl AppState {
     /// offering buttons that would only answer `409`.
     fn settle_notice(&self, req: &Request, mode: &str, outcome: &str, dev: &str) {
         let body = match mode {
-            "once" => "approved for a single use".to_string(),
-            "clone" => format!("cloned into the collection: {outcome}"),
-            "deny" => "denied".to_string(),
-            other => format!("{other}: {outcome}"),
+            "once" => "已批准·一次".to_string(),
+            "clone" => format!("已克隆进集合：{outcome}"),
+            "deny" => "已拒绝".to_string(),
+            other => format!("{other}：{outcome}"),
         };
         let mut targets: Vec<String> = self.devices.active().into_iter().map(|d| d.topic).collect();
         if !dev.is_empty() {
@@ -396,7 +767,7 @@ impl AppState {
     /// Decide a request: `once`, `clone` or `deny`. `source` is recorded in
     /// the audit trail (`web`, `ntfy:<device>`); `dev` is the device id whose
     /// link was used, if any.
-    pub fn decide(&self, id: &str, mode: &str) -> std::result::Result<String, String> {
+    pub fn decide(&self, id: &str, mode: &str) -> std::result::Result<String, DecideError> {
         self.decide_as(id, mode, "web", "")
     }
 
@@ -406,12 +777,10 @@ impl AppState {
         mode: &str,
         source: &str,
         dev: &str,
-    ) -> std::result::Result<String, String> {
-        let req = self
-            .expire_if_needed(id)
-            .ok_or_else(|| format!("unknown request {id}"))?;
+    ) -> std::result::Result<String, DecideError> {
+        let req = self.expire_if_needed(id).ok_or(DecideError::Missing)?;
         if req.status != "pending" {
-            return Err(format!("request is already {}", req.status));
+            return Err(DecideError::Already(req.status.clone()));
         }
         let by = source.to_string();
         let result = match mode {
@@ -423,26 +792,31 @@ impl AppState {
                     r.decided_by = by.clone();
                     r.expires_at = until;
                 });
-                Ok("approved for a single use".into())
+                Ok("已批准·一次".into())
             }
             "clone" => {
-                let items = self.personal_items(&req.term)?;
+                let items = self
+                    .personal_items(&req.term)
+                    .map_err(DecideError::Failed)?;
                 let hit = items
                     .iter()
                     .find(|i| i.id == req.item_id)
                     .or_else(|| items.first())
-                    .ok_or_else(|| "the approved item vanished".to_string())?;
-                match self.create_item(hit) {
+                    .ok_or(DecideError::Vanished)?;
+                let target = self.request_coll(&req).ok_or_else(|| {
+                    DecideError::Failed(format!(
+                        "集合 {} 已不在配置里，克隆取消",
+                        req.collection_label
+                    ))
+                })?;
+                match self.create_item(&target, hit) {
                     Ok(new_id) => {
                         self.store.update(id, |r| {
                             r.status = "approved_clone".into();
                             r.decided_at = now();
                             r.decided_by = by.clone();
                         });
-                        Ok(format!(
-                            "cloned into {} as {new_id}",
-                            self.cfg.collection_label
-                        ))
+                        Ok(format!("已克隆进 {}（{new_id}）", target.label))
                     }
                     Err(e) => {
                         self.store.update(id, |r| {
@@ -450,7 +824,7 @@ impl AppState {
                             r.decided_at = now();
                             r.decided_by = by.clone();
                         });
-                        Err(format!("clone failed: {e}"))
+                        Err(DecideError::Failed(format!("克隆失败：{e}")))
                     }
                 }
             }
@@ -460,9 +834,9 @@ impl AppState {
                     r.decided_at = now();
                     r.decided_by = by.clone();
                 });
-                Ok("denied".into())
+                Ok("已拒绝".into())
             }
-            other => Err(format!("unknown mode {other}")),
+            other => Err(DecideError::Failed(format!("未知操作：{other}"))),
         };
         if let Ok(msg) = &result {
             self.settle_notice(&req, mode, msg, dev);
@@ -471,25 +845,41 @@ impl AppState {
     }
 }
 
-const PICO_CSS: &str = include_str!("../static/pico.min.css");
-const ALPINE_JS: &str = include_str!("../static/alpine.min.js");
-const APP_CSS: &str = r#":root { --pico-font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
-.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .82rem; word-break: break-all; }
-table td { vertical-align: top; }
-td form { margin: 0; }
-td .row { display: flex; gap: .4rem; flex-wrap: wrap; }
-.qr { width: 104px; height: 104px; image-rendering: pixelated; background: #fff; padding: 4px; border-radius: 6px; }
-td:nth-child(1) { min-width: 6.5rem; }
-td:nth-child(2) { min-width: 10.5rem; }
-td:nth-child(3) { min-width: 11rem; }
-.topic { white-space: nowrap; }
-.deep { word-break: break-all; font-size: .74rem; }
-/* Phones: the three decision buttons stack instead of squeezing into one row. */
-@media (max-width: 520px) {
-  .stack { display: grid; gap: .5rem; }
-  .stack > * { width: 100%; margin: 0; }
+/// Why a decision could not be applied. The console turns each variant into a
+/// page a human can act on instead of the raw English string the store used to
+/// leak (`request is already expired`).
+#[derive(Debug, Clone)]
+pub enum DecideError {
+    /// No such request id (typo, pruned, or a link from a wiped store).
+    Missing,
+    /// The request is no longer `pending`; carries the state it moved to.
+    Already(String),
+    /// Approving a clone needs the item, and the vault no longer has it.
+    Vanished,
+    /// The vault said no.
+    Failed(String),
 }
-"#;
+
+impl DecideError {
+    pub fn state(&self) -> &str {
+        match self {
+            DecideError::Missing => "missing",
+            DecideError::Already(s) => s.as_str(),
+            DecideError::Vanished => "vanished",
+            DecideError::Failed(_) => "failed",
+        }
+    }
+
+    pub(crate) fn detail(&self) -> String {
+        match self {
+            DecideError::Missing => String::new(),
+            DecideError::Already(_) => String::new(),
+            DecideError::Vanished => "保险库里已经找不到这一条了。".to_string(),
+            DecideError::Failed(e) => e.clone(),
+        }
+    }
+}
+
 
 /// Human-friendly age for the console tables; the screenshot in the README is
 /// the only place a raw epoch would look out of place, and it reads better
@@ -567,7 +957,7 @@ fn ntfy_body(who: &str, item: &str, reason: &str) -> String {
     line
 }
 
-fn one_line(s: &str, max: usize) -> String {
+pub(crate) fn one_line(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
         return flat;
@@ -625,6 +1015,7 @@ async fn healthz_public(State(st): State<std::sync::Arc<AppState>>) -> Json<Valu
 }
 
 fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
+    let setup_needed = st.cfg.needs_setup();
     let session = {
         let c = st.client.lock().expect("client lock");
         c.session.is_some()
@@ -654,9 +1045,15 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
     };
     Json(json!({
         "status": "ok",
+        "setup": { "needed": setup_needed },
         "upstream": st.cfg.base_url,
-        "collection": st.cfg.collection_label,
-        "collection_id": st.cfg.collection_id,
+        "collections": st
+            .cfg
+            .collections
+            .iter()
+            .enumerate()
+            .map(|(i, c)| json!({ "label": c.label, "default": i == 0 }))
+            .collect::<Vec<_>>(),
         "session": session,
         "pending": st.store.pending().len(),
         "requests": st.store.rows.lock().map(|r| r.len()).unwrap_or(0),
@@ -664,6 +1061,9 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
         "auth": auth,
         "push": { "enabled": st.push.enabled(), "subs": st.push.count() },
         "ntfy": { "enabled": st.ntfy.enabled(), "topic": st.ntfy.topic },
+        "passwordless": {
+            "supported": st.caps.lock().map(|c| c.clone()).unwrap_or_default(),
+        },
         "devices": {
             "active": st.devices.active().len(),
             "total": st.devices.all().len(),
@@ -673,6 +1073,20 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
 }
 
 async fn mcp_endpoint(State(st): State<std::sync::Arc<AppState>>, body: String) -> Response {
+    // Half-configured is worse than down: an unconfigured gate would answer
+    // every call with an opaque vault error, so say what is actually wrong.
+    if st.cfg.needs_setup() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("content-type", "application/json")],
+            mcp::err_json(
+                -32603,
+                "warden-gate is not configured yet: open /setup on the internal listener",
+            )
+            .to_string(),
+        )
+            .into_response();
+    }
     let req: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => return Json(mcp::err_json(-32700, &format!("parse error: {e}"))).into_response(),
@@ -695,7 +1109,7 @@ async fn mcp_endpoint(State(st): State<std::sync::Arc<AppState>>, body: String) 
             }),
         ),
         "ping" => mcp::ok_json(id, json!({})),
-        "tools/list" => mcp::ok_json(id, mcp::tool_list()),
+        "tools/list" => mcp::ok_json(id, mcp::tool_list(&st.cfg.collections)),
         "tools/call" => {
             let name = req
                 .pointer("/params/name")
@@ -726,7 +1140,7 @@ async fn debug_delete(
     headers: HeaderMap,
     Query(q): Query<IdQuery>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     let mut client = st.client.lock().unwrap_or_else(|e| e.into_inner());
@@ -927,7 +1341,13 @@ async fn approve(
 ) -> Response {
     if q.mode == "ask" {
         let Some(req) = st.store.get(&q.id) else {
-            return (StatusCode::NOT_FOUND, "unknown request").into_response();
+            return console::notice_page(
+                StatusCode::NOT_FOUND,
+                "warn",
+                "没有这条审批",
+                &format!("这个 ID 不存在，可能已被清理，或者链接没复制完整。请求 ID：{}", q.id),
+                &[("回到审批台", "/ui")],
+            );
         };
         let link = |mode: &str| {
             format!(
@@ -939,20 +1359,25 @@ async fn approve(
             )
         };
         let page = format!(
-            "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
-             <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-             <title>warden-gate · 审批</title>\
-             <link rel=stylesheet href=/assets/pico.css>\
-             <link rel=stylesheet href=/assets/app.css></head><body><main class=container>\
-             <article><header><h2>{name}</h2><p class=mono>{term}</p></header>\
-             <p>状态 <kbd>{status}</kbd></p>\
-             <p>理由 <small>{reason}</small></p>\
-             <div role=group class=stack>\
-             <a role=button href=\"{once}\">用一次（10 分钟内可取）</a>\
-             <a role=button class=secondary href=\"{clone}\">克隆进集合</a>\
-             <a role=button class=contrast href=\"{deny}\">拒绝</a></div>\
-             <footer><small>链接带签名，15 分钟内有效，用过即废。</small></footer>\
-             </article></main></body></html>",
+            r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>warden-gate · 审批</title>
+<meta name="theme-color" content="#0e1116">
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/theme.js"></script></head>
+<body><main class="auth"><div class="card">
+<div class="brandline"><span class="brandmark">W</span><b>warden-gate</b></div>
+<span class="badge brand">{status}</span>
+<h1 style="margin:var(--s3) 0 0">{name}</h1>
+<p class="sub mono">{term}</p>
+<p class="sub">理由：{reason}</p>
+<div style="display:grid;gap:var(--s2);margin-top:var(--s4)">
+<a class="btn block" href="{once}">用一次（10 分钟内可取）</a>
+<a class="btn ghost block" href="{clone}">克隆进集合</a>
+<a class="btn danger block" href="{deny}">拒绝</a>
+</div>
+<p class="footer-note">链接带签名，15 分钟内有效，用过即废。</p>
+</div></main></body></html>"##,
             name = html_escape(&req.item_name),
             term = html_escape(&req.term),
             status = html_escape(&req.status),
@@ -968,7 +1393,13 @@ async fn approve(
         return Html(page).into_response();
     }
     if !verify(&st, &q.id, &q.mode, q.exp, &q.sig, &q.dev) {
-        return (StatusCode::FORBIDDEN, "bad or expired link").into_response();
+        return console::notice_page(
+            StatusCode::FORBIDDEN,
+            "warn",
+            "这个链接无效或已过期",
+            "审批链接自带签名，15 分钟内有效，用过一次就废。请在控制台重新发起。",
+            &[("回到审批台", "/ui")],
+        );
     }
     let source = match st.devices.get(&q.dev) {
         Some(d) if !d.name.is_empty() => format!("ntfy:{}", d.name),
@@ -976,99 +1407,139 @@ async fn approve(
         _ => format!("ntfy:{}", q.dev),
     };
     match st.decide_as(&q.id, &q.mode, &source, &q.dev) {
-        Ok(msg) => Html(format!(
-            "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
-             <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-             <title>warden-gate · 已处理</title>\
-             <link rel=stylesheet href=/assets/pico.css>\
-             <link rel=stylesheet href=/assets/app.css></head><body><main class=container>\
-             <article><h2>{msg}</h2><p class=mono>request {}</p>\
-             <footer><small>可以回到审批台查看后续。</small></footer></article>\
-             </main></body></html>",
-            q.id
-        ))
-        .into_response(),
-        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+        Ok(msg) => console::notice_page(
+            StatusCode::OK,
+            "ok",
+            &msg,
+            &format!("请求 {id} 已处理，可以关闭这个页面。", id = q.id),
+            &[("回到审批台", "/ui"), ("看最近记录", "/ui#recent")],
+        ),
+        Err(e) => console::decide_error_page(e.state(), &e.detail(), &q.id),
     }
 }
 
-async fn ui(State(st): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !basic_ok(&st, &headers) {
-        return unauthorized();
+#[derive(Deserialize)]
+pub(crate) struct UiMsg {
+    #[serde(default)]
+    m: Option<String>,
+}
+
+/// "剩 12 分" / "剩 40 秒" — an approval is only good for a short while, so the
+/// console says how long instead of leaving people to guess.
+fn left_label(expires_at: u64) -> String {
+    let left = expires_at.saturating_sub(now());
+    if left == 0 {
+        "已到期".to_string()
+    } else if left >= 60 {
+        format!("剩 {} 分", left / 60)
+    } else {
+        format!("剩 {left} 秒")
     }
-    let pending = st.store.pending();
+}
+
+/// Small monochrome glyph per request type so a card is scannable at a glance
+/// on a phone. Text, not emoji: it inherits the brand colour and the webfont.
+fn term_icon(term: &str) -> &'static str {
+    let t = term.trim();
+    if t.contains("登录") || t.eq_ignore_ascii_case("login") {
+        "钥"
+    } else if t.contains("笔记") || t.eq_ignore_ascii_case("note") {
+        "记"
+    } else if t.contains("卡") || t.eq_ignore_ascii_case("card") {
+        "卡"
+    } else if t.contains("身份") || t.eq_ignore_ascii_case("identity") {
+        "身"
+    } else {
+        "秘"
+    }
+}
+
+async fn ui(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<UiMsg>,
+) -> Response {
+    if console::needs_console(&st) {
+        return console::redirect_to("/ui/init");
+    }
+    if st.cfg.needs_setup() {
+        return console::setup_hint(&st);
+    }
+    if !console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui");
+    }
+    // Settle rows whose window has closed: leaving them in "待审批" offers
+    // buttons that can only answer 409.
+    let pending: Vec<Request> = st
+        .store
+        .pending()
+        .into_iter()
+        .filter(|r| {
+            if now() > r.expires_at {
+                let _ = st.store.update(&r.id, |x| x.status = "expired".into());
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
     let recent = st.store.recent(20);
-    let mut rows = String::new();
-    for r in &pending {
-        rows.push_str(&format!(
-            "<tr><td><strong>{name}</strong><br><small class=mono>{term}</small></td>\
-             <td><small>{reason}</small></td>\
-             <td><div role=group>\
-             <a role=button href=\"/approve?id={id}&mode=once&{once}\">用一次</a>\
-             <a role=button class=secondary href=\"/approve?id={id}&mode=clone&{clone}\">克隆</a>\
-             <a role=button class=contrast href=\"/approve?id={id}&mode=deny&{deny}\">拒绝</a>\
-             </div></td></tr>",
-            name = html_escape(&r.item_name),
-            term = html_escape(&r.term),
-            reason = if r.reason.is_empty() {
+    let cards: Vec<templates::Card> = pending
+        .iter()
+        .map(|r| templates::Card {
+            id: r.id.clone(),
+            icon: term_icon(&r.term),
+            name: r.item_name.clone(),
+            term: r.term.clone(),
+            exp: r.expires_at,
+            left: left_label(r.expires_at),
+            reason: r.reason.clone(),
+            once: sign(&st, &r.id, "once"),
+            clone: sign(&st, &r.id, "clone"),
+            deny: sign(&st, &r.id, "deny"),
+        })
+        .collect();
+    let hist: Vec<templates::HistRow> = recent
+        .iter()
+        .map(|r| templates::HistRow {
+            name: r.item_name.clone(),
+            status: status_label(&r.status),
+            by: if r.decided_by.is_empty() {
                 "-".to_string()
             } else {
-                html_escape(&r.reason)
+                r.decided_by.clone()
             },
-            id = r.id,
-            once = sign(&st, &r.id, "once"),
-            clone = sign(&st, &r.id, "clone"),
-            deny = sign(&st, &r.id, "deny"),
-        ));
-    }
-    if rows.is_empty() {
-        rows = "<tr><td colspan=3><small>没有待审批的请求</small></td></tr>".into();
-    }
-    let mut hist = String::new();
-    for r in &recent {
-        hist.push_str(&format!(
-            "<tr><td>{name}</td><td><kbd>{status}</kbd></td><td><small>{by}</small></td>\
-             <td><small>{at}</small></td></tr>",
-            name = html_escape(&r.item_name),
-            status = status_label(&r.status),
-            by = if r.decided_by.is_empty() {
-                "-".to_string()
-            } else {
-                html_escape(&r.decided_by)
-            },
-            at = ago(r.decided_at.max(r.created_at)),
-        ));
-    }
-    let page = format!(
-        "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
-         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>warden-gate · 审批台</title>\
-         <link rel=stylesheet href=/assets/pico.css><link rel=stylesheet href=/assets/app.css>\
-         <script defer src=/assets/alpine.js></script></head><body x-data>\
-         <main class=container>\
-         <header><hgroup><h1>warden-gate</h1>\
-         <p>{label} · <a href=/ui/devices>设备管理</a> · {devices} 台设备在线</p></hgroup></header>\
-         <section><h2>待审批</h2>\
-         <table><thead><tr><th>条目</th><th>理由</th><th>操作</th></tr></thead>\
-         <tbody>{rows}</tbody></table></section>\
-         <section><h2>最近</h2>\
-         <table><thead><tr><th>条目</th><th>状态</th><th>来源</th><th>时间</th></tr></thead>\
-         <tbody>{hist}</tbody></table></section>\
-         <footer><small id=pushstate>推送未启用</small></footer>\
-         <script src=/ui/push.js></script>\
-         </main></body></html>",
-        label = html_escape(&st.cfg.collection_label),
-        devices = st.devices.active().len(),
-    );
+            at: ago(r.decided_at.max(r.created_at)),
+        })
+        .collect();
+    let vault_ready = st
+        .client
+        .lock()
+        .map(|c| c.has_session())
+        .unwrap_or(false);
+    let toast = match q.m.as_deref() {
+        Some(m) if !m.trim().is_empty() => m.trim().to_string(),
+        _ => String::new(),
+    };
+    let page = templates::render(&templates::ConsolePage {
+        label: st.cfg.coll_labels(),
+        devices: st.devices.active().len(),
+        toast,
+        vault_ready,
+        n: pending.len(),
+        cards,
+        hist,
+    });
     Html(page).into_response()
 }
+
 
 async fn ui_approve(
     State(st): State<std::sync::Arc<AppState>>,
     headers: HeaderMap,
     Query(q): Query<DecideQuery>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     let source = match st.devices.get(&q.dev) {
@@ -1078,10 +1549,10 @@ async fn ui_approve(
     match st.decide_as(&q.id, &q.mode, &source, &q.dev) {
         Ok(msg) => (
             StatusCode::SEE_OTHER,
-            [("location", "/ui"), ("x-msg", msg.as_str())],
+            [("location", format!("/ui?m={}", console::pct(&msg)))],
         )
             .into_response(),
-        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+        Err(e) => console::decide_error_page(e.state(), &e.detail(), &q.id),
     }
 }
 
@@ -1093,7 +1564,7 @@ fn oauth_shared_ok(headers: &HeaderMap, token: &str) -> bool {
         .is_some_and(|t| t == token)
 }
 
-fn basic_ok(st: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn basic_ok(st: &AppState, headers: &HeaderMap) -> bool {
     let Some(h) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -1109,10 +1580,11 @@ fn basic_ok(st: &AppState, headers: &HeaderMap) -> bool {
     let Some((u, p)) = pair.split_once(':') else {
         return false;
     };
-    u == st.cfg.ui_user && p == st.cfg.ui_pass
+    let (cu, cp) = st.admin_creds();
+    !cp.is_empty() && u == cu && p == cp
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [("www-authenticate", "Basic realm=\"warden-gate\"")],
@@ -1121,7 +1593,7 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-fn html_escape(s: &str) -> String {
+pub(crate) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -1163,7 +1635,7 @@ async fn push_subscribe(
     headers: HeaderMap,
     Json(body): Json<PushSubBody>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     let ua = headers
@@ -1171,13 +1643,16 @@ async fn push_subscribe(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    st.push.upsert(push::Subscription::from_web_push(
-        &body.endpoint,
-        &body.keys.p256dh,
-        &body.keys.auth,
-        &ua,
-    ));
-    Json(json!({ "status": "subscribed", "subscriptions": st.push.count() })).into_response()
+    let sub = push::Subscription::from_web_push(&body.endpoint, &body.keys.p256dh, &body.keys.auth, &ua);
+    st.push.upsert(sub.clone());
+    // The console shows one row per channel; a PWA install is a device too.
+    let dev = st.devices.upsert_push(&sub);
+    Json(json!({
+        "status": "subscribed",
+        "subscriptions": st.push.count(),
+        "device": dev.id,
+    }))
+    .into_response()
 }
 
 async fn push_unsubscribe(
@@ -1185,16 +1660,17 @@ async fn push_unsubscribe(
     headers: HeaderMap,
     Json(body): Json<EndpointBody>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     let removed = st.push.remove(&body.endpoint);
+    st.devices.remove_by_endpoint(&body.endpoint);
     Json(json!({ "status": if removed { "removed" } else { "unknown" }, "subscriptions": st.push.count() }))
         .into_response()
 }
 
 async fn push_test(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     let payload = json!({
@@ -1208,25 +1684,55 @@ async fn push_test(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
 }
 
 const SW_JS: &str = r#"// warden-gate service worker: show approval pushes, open the ask page.
+// Same protocol for Android Chrome and iOS 16.4+ (which rides on APNs).
 self.addEventListener('install', (e) => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+
 self.addEventListener('push', (event) => {
   let data = { title: 'warden-gate', body: 'approval needed' };
   try { data = event.data.json(); } catch (e) {}
-  event.waitUntil(self.registration.showNotification(data.title || 'warden-gate', {
+  const opts = {
     body: data.body || '',
-    data: { url: data.url || '/' },
-    tag: data.request_id || undefined,
+    data: { url: data.url || '/ui' },
+    tag: data.request_id || 'wg',
+    renotify: true,
     requireInteraction: true,
-  }));
+    badge: '/icon-192.png',
+    icon: '/icon-192.png',
+    lang: 'zh-CN',
+  };
+  event.waitUntil((async () => {
+    await self.registration.showNotification(data.title || 'warden-gate', opts);
+    if (self.navigator.setAppBadge) { try { await self.navigator.setAppBadge(1); } catch (e) {} }
+  })());
 });
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const url = (event.notification.data && event.notification.data.url) || '/ui';
-  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
-    for (const c of list) { if (c.url === url && 'focus' in c) return c.focus(); }
+  event.waitUntil((async () => {
+    if (self.navigator.clearAppBadge) { try { await self.navigator.clearAppBadge(); } catch (e) {} }
+    const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const c of list) {
+      if (c.url.startsWith(self.registration.scope) && 'focus' in c) return c.focus();
+    }
     return self.clients.openWindow(url);
-  }));
+  })());
+});
+
+// iOS rotates the endpoint when the PWA is reinstalled; re-register silently so
+// a phone holding the stale endpoint keeps receiving.
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil((async () => {
+    const sub = event.newSubscription || await self.registration.pushManager.getSubscription();
+    if (!sub) return;
+    const json = sub.toJSON();
+    await fetch('/push/subscribe', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys }),
+    });
+  })());
 });
 "#;
 
@@ -1260,49 +1766,189 @@ async fn icon(State(_st): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+const ICON_PNG_192: &[u8] = include_bytes!("../static/icon-192.png");
+const ICON_PNG_512: &[u8] = include_bytes!("../static/icon-512.png");
+const ICON_TOUCH: &[u8] = include_bytes!("../static/apple-touch-icon.png");
+
+fn png_response(body: &'static [u8]) -> Response {
+    ([( "content-type", "image/png"), ("cache-control", "max-age=86400")], body).into_response()
+}
+
+async fn icon_192() -> Response {
+    png_response(ICON_PNG_192)
+}
+
+async fn icon_512() -> Response {
+    png_response(ICON_PNG_512)
+}
+
+async fn icon_touch() -> Response {
+    png_response(ICON_TOUCH)
+}
+
 async fn manifest(State(st): State<Arc<AppState>>) -> Response {
-    Json(json!({
-        "name": "warden-gate approvals",
-        "short_name": "approvals",
+    let body = json!({
+        "id": "/ui",
+        "name": "warden-gate 审批台",
+        "short_name": "审批台",
+        "description": "手机端取用请求的第二步验证",
+        "lang": "zh-CN",
+        "dir": "ltr",
         "start_url": "/ui",
         "scope": "/",
         "display": "standalone",
+        "display_override": ["standalone", "minimal-ui"],
+        "orientation": "portrait",
         "background_color": "#0f1115",
         "theme_color": "#0f1115",
-        "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }],
-        "gate": st.cfg.collection_label,
-    }))
-    .into_response()
+        "categories": ["productivity", "utilities"],
+        // iOS ignores SVG here: home-screen icons have to be PNG.
+        "icons": [
+            { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+            { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+            { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+        ],
+        "shortcuts": [
+            { "name": "审批台", "url": "/ui" },
+            { "name": "设备", "url": "/ui/devices" }
+        ],
+        "gate": st.cfg.coll_labels(),
+    });
+    (
+        [
+            ("content-type", "application/manifest+json"),
+            ("cache-control", "max-age=300"),
+        ],
+        body.to_string(),
+    )
+        .into_response()
 }
 
-const PUSH_JS: &str = r#"// Registered by /ui: turn this device into an approval receiver.
+const PUSH_JS: &str = r#"// /ui push panel. iOS only allows Web Push from an installed PWA and the
+// subscribe() call must sit inside a tap, so nothing auto-subscribes here.
 (async () => {
-  const out = document.getElementById('pushstate');
-  const say = (t) => { if (out) out.textContent = t; };
+  const box = document.getElementById('pushbox');
+  if (!box) return;
+  const dot = document.getElementById('pushdot');
+  const state = document.getElementById('pushstate');
+  const hint = document.getElementById('pushhint');
+  const acts = document.getElementById('pushacts');
+
+  const ua = navigator.userAgent;
+  const isIOS = /iPad|iPhone|iPod/.test(ua)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+  const set = (text, cls) => {
+    state.textContent = text;
+    dot.className = 'dot' + (cls ? ' ' + cls : '');
+  };
+  const say = (t) => { hint.textContent = t; };
+  const raw = (key) => Uint8Array.from(
+    atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  const post = (path, body) => fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-    say('this browser cannot receive push'); return;
+    set('此浏览器不支持 Web Push', 'off');
+    say('iOS 需要 16.4 及以上版本，并先从主屏幕图标启动。');
+    return;
   }
-  if (Notification.permission === 'denied') { say('notifications are blocked in settings'); return; }
+
+  let reg = null;
+  try { reg = await navigator.serviceWorker.register('/sw.js'); } catch (e) {}
+  if (!reg) { set('Service Worker 注册失败', 'off'); say('检查 /sw.js 是否返回 200。'); return; }
+
+  let vapid = null;
   try {
-    const reg = await navigator.serviceWorker.register('/sw.js');
     const r = await fetch('/push/vapid');
-    if (!r.ok) { say('服务器未配置推送（VAPID）'); return; }
-    const { key } = await r.json();
-    const raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) {
-      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw });
-    }
-    const body = { endpoint: sub.endpoint, keys: sub.toJSON().keys };
-    const res = await fetch('/push/subscribe', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    say(res.ok ? 'push enabled on this device' : 'subscription rejected (' + res.status + ')');
-  } catch (e) {
-    say('push setup failed: ' + e);
+    if (r.ok) vapid = (await r.json()).key;
+  } catch (e) {}
+  if (!vapid) {
+    set('服务器未配置推送', 'off');
+    say('缺少 VAPID 私钥：在 .env 设 VAPID_PRIVATE_KEY / VAPID_PUBLIC_KEY 后重启容器。');
+    return;
   }
+
+  const btn = (label, cls, fn) => {
+    const el = document.createElement('button');
+    el.className = 'btn' + (cls ? ' ' + cls : '');
+    el.type = 'button';
+    el.textContent = label;
+    el.addEventListener('click', async () => {
+      el.disabled = true;
+      try { await fn(); } catch (e) { say('操作失败：' + e); }
+      el.disabled = false;
+    });
+    acts.appendChild(el);
+    return el;
+  };
+
+  const enable = async () => {
+    const p = await Notification.requestPermission();
+    if (p !== 'granted') { set('通知权限被拒绝', 'off'); say('去系统设置允许通知后再试。'); return; }
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw(vapid) });
+    const j = sub.toJSON();
+    const r = await post('/push/subscribe', { endpoint: j.endpoint, keys: j.keys });
+    if (r.ok) { set('已开启推送', 'on'); say('这台设备会收到审批通知。'); render(); }
+    else { set('订阅被拒绝 (' + r.status + ')', 'off'); }
+  };
+
+  const disable = async () => {
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) { await post('/push/unsubscribe', { endpoint: sub.endpoint }); await sub.unsubscribe(); }
+    set('推送已关闭', 'off');
+    say('这台设备不再接收通知。');
+    render();
+  };
+
+  const render = async () => {
+    acts.replaceChildren();
+    const sub = await reg.pushManager.getSubscription();
+    const perm = Notification.permission;
+    if (sub && perm === 'granted') {
+      set('已开启推送', 'on');
+      btn('发送测试通知', 'ghost', async () => {
+        const r = await post('/push/test');
+        if (!r.ok) { say('发送失败 (' + r.status + ')'); return; }
+        const j = await r.json().catch(() => ({}));
+        const sent = j.sent || 0;
+        if (!sent) {
+          // 0 recipients is not a success: say so instead of faking delivery.
+          set('没有可投递的设备', 'off');
+          say('服务器没有存下任何订阅：先点「开启推送」并允许通知。'
+            + (j.errors && j.errors.length ? ' 错误：' + j.errors[0] : ''));
+          return;
+        }
+        say('已投递到 ' + sent + ' 台设备，看通知栏。');
+        if (j.errors && j.errors.length) say('部分失败：' + j.errors[0]);
+      });
+      btn('关闭推送', 'ghost', disable);
+      return;
+    }
+    if (isIOS && !standalone) {
+      set('iOS 需先安装为应用', 'off');
+      const old = box.querySelector('ol');
+      if (old) old.remove();
+      const ol = document.createElement('ol');
+      ol.innerHTML = '<li>用 Safari 打开本页</li><li>点底部「分享」→「添加到主屏幕」</li>'
+        + '<li>从主屏幕图标重新打开</li><li>点下面的「开启推送」</li>';
+      box.appendChild(ol);
+      say('iOS 的 Web Push 走 APNs，只有从主屏幕启动的 PWA 才能订阅。');
+      return;
+    }
+    set(perm === 'denied' ? '通知权限被拒绝' : '推送未开启', perm === 'denied' ? 'off' : '');
+    say(perm === 'denied'
+      ? '在系统设置里允许通知，再从主屏幕打开本应用。'
+      : '开启后审批请求会像系统通知一样弹出，点一下直达审批台。');
+    btn('开启推送', '', enable);
+  };
+
+  await render();
 })();
 "#;
 
@@ -1315,6 +1961,67 @@ async fn ui_push_js() -> Response {
         PUSH_JS,
     )
         .into_response()
+}
+
+/// The console stylesheet and behaviour live as real files under `static/` so
+/// they can be edited and linted. `include_str!` keeps the image single-binary:
+/// there is no runtime file lookup and no volume to mount.
+const APP_CSS: &str = include_str!("../static/app.css");
+const APP_JS: &str = include_str!("../static/app.js");
+const THEME_JS_SRC: &str = include_str!("../static/theme.js");
+const SETUP_JS: &str = include_str!("../static/setup.js");
+
+async fn ui_app_css() -> Response {
+    (
+        [
+            ("content-type", "text/css; charset=utf-8"),
+            ("cache-control", "public, max-age=300"),
+        ],
+        APP_CSS,
+    )
+        .into_response()
+}
+
+async fn ui_app_js() -> Response {
+    (
+        [
+            ("content-type", "text/javascript"),
+            ("cache-control", "public, max-age=300"),
+        ],
+        APP_JS,
+    )
+        .into_response()
+}
+
+async fn ui_setup_js() -> Response {
+    (
+        [
+            ("content-type", "text/javascript"),
+            ("cache-control", "public, max-age=300"),
+        ],
+        SETUP_JS,
+    )
+        .into_response()
+}
+
+async fn ui_theme_js() -> Response {
+    (
+        [
+            ("content-type", "text/javascript"),
+            ("cache-control", "public, max-age=300"),
+        ],
+        THEME_JS_SRC,
+    )
+        .into_response()
+}
+
+/// Component gallery: every class the console uses, on one page. Contributors
+/// change `static/app.css` against this page instead of guessing.
+async fn kit_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !console::console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui/kit");
+    }
+    Html(templates::render(&templates::KitPage)).into_response()
 }
 
 /// Public surface: the MCP endpoint (bearer-guarded when an IdP or shared token
@@ -1394,78 +2101,63 @@ async fn device_qr(
     qr_svg(&payload)
 }
 
-async fn devices_page(State(st): State<std::sync::Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !basic_ok(&st, &headers) {
-        return unauthorized();
+async fn devices_page(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if console::needs_console(&st) {
+        return console::redirect_to("/ui/init");
+    }
+    if st.cfg.needs_setup() {
+        return console::setup_hint(&st);
+    }
+    if !console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui/devices");
     }
     let host = ntfy_host(&st.cfg);
-    let mut rows = String::new();
-    for d in st.devices.all() {
-        let actions = if d.revoked {
-            format!(
-                "<form method=post action=/ui/devices/restore>\
-                 <input type=hidden name=id value={id}><button class=secondary>恢复</button></form>",
-                id = d.id
-            )
-        } else {
-            format!(
-                "<form method=post action=/ui/devices/revoke>\
-                 <input type=hidden name=id value={id}><button class=contrast>吊销</button></form>\
-                 <form method=post action=/ui/devices/rotate>\
-                 <input type=hidden name=id value={id}><button class=secondary>换 topic</button></form>",
-                id = d.id
-            )
-        };
-        let state = if d.revoked {
-            "<mark>已吊销</mark>".to_string()
-        } else {
-            "<ins>在线</ins>".to_string()
-        };
-        rows.push_str(&format!(
-            "<tr><td><strong>{name}</strong><br><small>{owner}</small></td>\
-             <td><span class=\"mono topic\">{topic}</span><br>{state} <small>已发送 {sends}</small></td>\
-             <td><img class=qr src=\"/ui/qr?dev={id}\" alt=绑定二维码><br>\
-             <small class=\"mono deep\">ntfy://{host}</small><br>\
-             <small class=\"mono deep\">{topic}</small></td>\
-             <td><div class=row>{actions}</div></td></tr>",
-            name = html_escape(&d.name),
-            owner = if d.owner.is_empty() {
-                "-".to_string()
-            } else {
-                html_escape(&d.owner)
-            },
-            topic = html_escape(&d.topic),
-            state = state,
-            sends = d.sends,
-            id = d.id,
-            host = html_escape(&host),
-            actions = actions,
-        ));
-    }
-    if rows.is_empty() {
-        rows = "<tr><td colspan=4><small>还没有绑定设备</small></td></tr>".into();
-    }
-    let page = format!(
-        "<!doctype html><html lang=zh data-theme=dark><head><meta charset=utf-8>\
-         <meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>warden-gate · 设备</title>\
-         <link rel=stylesheet href=/assets/pico.css><link rel=stylesheet href=/assets/app.css>\
-         <script defer src=/assets/alpine.js></script></head><body x-data>\
-         <main class=container>\
-         <header><hgroup><h1>绑定设备</h1><p>每台设备一个独立 topic；吊销立即停发，换 topic 让旧链接失效。</p></hgroup>\
-         <p><a role=button class=secondary href=/ui>返回审批台</a></p></header>\
-         <table><thead><tr><th>设备</th><th>topic</th><th>绑定</th><th>操作</th></tr></thead>\
-         <tbody>{rows}</tbody></table>\
-         <section><h2>绑定新设备</h2>\
-         <form method=post action=/ui/devices/add>\
-           <div class=grid>\
-             <label>名称<input name=name placeholder=\"Pixel 9\" required></label>\
-             <label>主人<input name=owner placeholder=\"可留空\"></label>\
-           </div>\
-           <button type=submit>生成 topic 与二维码</button></form>\
-         <p><small>用手机 ntfy 应用扫描二维码，或在应用内添加订阅并填入上面的 topic。</small></p>\
-         </section></main></body></html>"
-    );
+    let rows: Vec<templates::DevRow> = st
+        .devices
+        .all()
+        .into_iter()
+        .map(|d| {
+            let push = d.is_push();
+            let ep = d.topic.trim_start_matches("https://");
+            templates::DevRow {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                channel: if push { "Web Push" } else { "ntfy" },
+                push,
+                revoked: d.revoked,
+                owner: if d.owner.is_empty() {
+                    "-".to_string()
+                } else if push {
+                    "来自浏览器 UA".to_string()
+                } else {
+                    d.owner.clone()
+                },
+                sends: d.sends.to_string(),
+                err: if d.last_error.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{} 失败：{}",
+                        if push { "推送" } else { "投递" },
+                        d.last_error
+                    )
+                },
+                host_only: ep.split('/').next().unwrap_or(ep).to_string(),
+                topic: d.topic.clone(),
+                ntfy_url: format!("ntfy://{host}"),
+                host: host.clone(),
+            }
+        })
+        .collect();
+    let toast = match q.get("m") {
+        Some(m) if !m.is_empty() => m.trim().to_string(),
+        _ => String::new(),
+    };
+    let page = templates::render(&templates::DevicesPage { toast, rows });
     Html(page).into_response()
 }
 
@@ -1474,7 +2166,7 @@ async fn device_add(
     headers: HeaderMap,
     axum::Form(form): axum::Form<DeviceForm>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     if form.name.trim().is_empty() {
@@ -1498,11 +2190,58 @@ async fn device_revoke(
     headers: HeaderMap,
     axum::Form(form): axum::Form<DeviceIdForm>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
+    }
+    if let Some(dev) = st.devices.get(&form.id) {
+        if dev.is_push() {
+            // A revoked Web Push device must stop receiving, and the browser
+            // only re-registers on an explicit "开启推送" tap.
+            st.push.remove(&dev.topic);
+        }
     }
     let _ = st.devices.revoke(&form.id);
     (StatusCode::SEE_OTHER, [("location", "/ui/devices")]).into_response()
+}
+
+/// Per-device smoke test: the row button should prove *that* channel works,
+/// not broadcast to everything the way /push/test does.
+async fn device_test(
+    State(st): State<std::sync::Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<DeviceIdForm>,
+) -> Response {
+    if !console_ok(&st, &headers) {
+        return unauthorized();
+    }
+    let dev = match st.devices.get(&form.id) {
+        Some(d) => d,
+        None => return (StatusCode::NOT_FOUND, "unknown device").into_response(),
+    };
+    if dev.revoked {
+        return (StatusCode::CONFLICT, "device revoked").into_response();
+    }
+    let payload = json!({
+        "title": "warden-gate",
+        "body": "channel test",
+        "url": st.cfg.public_base,
+    });
+    let (ok, err) = if dev.is_push() {
+        match st.push.send_to(&dev.topic, &payload) {
+            Ok(()) => (true, String::new()),
+            Err(e) => (false, e),
+        }
+    } else {
+        let ok = st.ntfy.resolve_to(&dev.topic, "warden-gate", "channel test");
+        (ok, if ok { String::new() } else { "ntfy publish failed".to_string() })
+    };
+    st.devices.touch(&dev.id, ok, &err);
+    let where_to = if dev.is_push() {
+        format!("/ui/devices?m={}", console::pct(if ok { "已推送到这台设备" } else { "推送失败" }))
+    } else {
+        format!("/ui/devices?m={}", console::pct(if ok { "已向 topic 发出一条" } else { "投递失败" }))
+    };
+    (StatusCode::SEE_OTHER, [("location", where_to.as_str())]).into_response()
 }
 
 async fn device_restore(
@@ -1510,7 +2249,7 @@ async fn device_restore(
     headers: HeaderMap,
     axum::Form(form): axum::Form<DeviceIdForm>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     let _ = st.devices.restore(&form.id);
@@ -1522,48 +2261,15 @@ async fn device_rotate(
     headers: HeaderMap,
     axum::Form(form): axum::Form<DeviceIdForm>,
 ) -> Response {
-    if !basic_ok(&st, &headers) {
+    if !console_ok(&st, &headers) {
         return unauthorized();
     }
     let _ = st.devices.rotate(&form.id, &st.cfg.device_prefix);
     (StatusCode::SEE_OTHER, [("location", "/ui/devices")]).into_response()
 }
 
-async fn pico_css() -> Response {
-    (
-        StatusCode::OK,
-        [
-            ("content-type", "text/css; charset=utf-8"),
-            ("cache-control", "public, max-age=86400"),
-        ],
-        PICO_CSS,
-    )
-        .into_response()
-}
 
-async fn app_css() -> Response {
-    (
-        StatusCode::OK,
-        [
-            ("content-type", "text/css; charset=utf-8"),
-            ("cache-control", "public, max-age=86400"),
-        ],
-        APP_CSS,
-    )
-        .into_response()
-}
 
-async fn alpine_js() -> Response {
-    (
-        StatusCode::OK,
-        [
-            ("content-type", "text/javascript; charset=utf-8"),
-            ("cache-control", "public, max-age=86400"),
-        ],
-        ALPINE_JS,
-    )
-        .into_response()
-}
 
 fn public_router(st: Arc<AppState>) -> Router {
     Router::new()
@@ -1575,9 +2281,9 @@ fn public_router(st: Arc<AppState>) -> Router {
         .route("/sw.js", get(sw_js))
         .route("/manifest.webmanifest", get(manifest))
         .route("/icon.svg", get(icon))
-        .route("/assets/pico.css", get(pico_css))
-        .route("/assets/app.css", get(app_css))
-        .route("/assets/alpine.js", get(alpine_js))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
+        .route("/apple-touch-icon.png", get(icon_touch))
         .with_state(st)
 }
 
@@ -1589,6 +2295,17 @@ fn public_router(st: Arc<AppState>) -> Router {
 fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
     let mut r = Router::new()
         .route("/ui", get(ui))
+        .route("/ui/login", get(console::login_page).post(console::login_submit))
+        .route("/ui/init", get(console::init_page).post(console::init_submit))
+        .route("/ui/reset", get(console::reset_page).post(console::reset_submit))
+        .route(
+            "/ui/authorize",
+            get(console::authorize_page).post(console::authorize_submit),
+        )
+        .route("/ui/logout", get(console::logout).post(console::logout))
+        .route("/setup", get(console::setup_page))
+        .route("/setup/probe", post(console::setup_probe))
+        .route("/setup/save", post(console::setup_save))
         .route("/ui/approve", get(ui_approve).post(ui_approve))
         .route("/token", get(token))
         .route("/push/vapid", get(push_vapid))
@@ -1596,9 +2313,15 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
         .route("/push/unsubscribe", post(push_unsubscribe))
         .route("/push/test", post(push_test))
         .route("/ui/push.js", get(ui_push_js))
+        .route("/ui/app.css", get(ui_app_css))
+        .route("/ui/app.js", get(ui_app_js))
+        .route("/ui/setup.js", get(ui_setup_js))
+        .route("/ui/theme.js", get(ui_theme_js))
+        .route("/ui/kit", get(kit_page))
         .route("/ui/devices", get(devices_page))
         .route("/ui/devices/add", post(device_add))
         .route("/ui/devices/revoke", post(device_revoke))
+        .route("/ui/devices/test", post(device_test))
         .route("/ui/devices/restore", post(device_restore))
         .route("/ui/devices/rotate", post(device_rotate))
         .route("/ui/qr", get(device_qr));
@@ -1609,10 +2332,10 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
             .route("/sw.js", get(sw_js))
             .route("/manifest.webmanifest", get(manifest))
             .route("/icon.svg", get(icon))
-            .route("/assets/pico.css", get(pico_css))
-            .route("/assets/app.css", get(app_css))
-            .route("/assets/alpine.js", get(alpine_js));
-    }
+            .route("/icon-192.png", get(icon_192))
+            .route("/icon-512.png", get(icon_512))
+            .route("/apple-touch-icon.png", get(icon_touch))
+            }
     if st.cfg.debug {
         r = r
             .route("/debug/sync", get(debug_sync))
@@ -1630,15 +2353,62 @@ async fn main() {
         return;
     }
     let cfg = Config::from_env();
-    if cfg.email.is_empty() || cfg.password.is_empty() {
-        eprintln!("BW_EMAIL / BW_PASSWORD are required");
-        std::process::exit(1);
-    }
+    let first_run = cfg.needs_setup();
     let st = std::sync::Arc::new(AppState::new(cfg));
-    {
+    // Subscriptions outlive restarts (they live in push_subs.jsonl); the device
+    // registry is what the console lists, so re-link any that predate the row.
+    for sub in st.push.subs() {
+        st.devices.upsert_push(&sub);
+    }
+    if first_run {
+        // No vault credentials yet: stay up so the wizard can collect them,
+        // but keep the MCP surface closed until it has.
+        eprintln!("setup required — /mcp answers 503 until the wizard has run");
+        if !st.setup_token.is_empty() {
+            // The token goes to a file as well: reading it in the fnOS file
+            // manager beats `docker compose logs | grep` for the operator, and
+            // a LAN browser never needs it at all.
+            let token_path = std::path::Path::new(&st.cfg.setup_path)
+                .with_file_name("setup-token.txt");
+            let wrote = std::fs::write(&token_path, format!("{}\n", st.setup_token)).is_ok();
+            eprintln!("setup token: {}", st.setup_token);
+            eprintln!(
+                "open http://<this-host>:{}/setup (LAN needs no token)",
+                st.cfg.internal_port.max(st.cfg.port)
+            );
+            if wrote {
+                eprintln!("setup token also written to {}", token_path.display());
+            }
+        }
+    } else {
         let mut c = st.client.lock().expect("client lock");
-        match c.login() {
-            Ok(()) => eprintln!("login ok"),
+        let logged = if st.cfg.auth_mode == "manual" {
+            eprintln!("manual authorization mode — open /ui/authorize to lend credentials for this run");
+            Ok(())
+        } else if st.cfg.user_key.trim().is_empty() {
+            c.login()
+        } else {
+            c.login_with_key(&st.cfg.user_key)
+        };
+        match logged {
+            Ok(()) => {
+                eprintln!("login ok");
+                // One shot per boot: the device endpoints only exist after the
+                // upstream PRs merge, so this is cheap and tells the operator
+                // (via /healthz) whether auth_mode="device" is even possible.
+                match c.capabilities() {
+                    Ok(list) => {
+                        let names: Vec<String> = list.iter().map(|x| x.as_str().to_string()).collect();
+                        if names.is_empty() {
+                            eprintln!("passwordless: no device endpoints upstream (PRs unmerged)");
+                        } else {
+                            eprintln!("passwordless: upstream supports {}", names.join(", "));
+                        }
+                        *st.caps.lock().expect("caps lock") = names;
+                    }
+                    Err(e) => eprintln!("passwordless: probe failed: {e}"),
+                }
+            }
             Err(e) => eprintln!("login failed (will retry on first call): {e}"),
         }
     }
@@ -1668,7 +2438,12 @@ async fn main() {
         let listener = tokio::net::TcpListener::bind(public_addr)
             .await
             .expect("bind");
-        axum::serve(listener, merged).await.expect("serve");
+        axum::serve(
+            listener,
+            merged.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("serve");
     } else {
         let internal_addr = SocketAddr::from(([0, 0, 0, 0], st.cfg.internal_port));
         eprintln!("warden-gate internal listener on {internal_addr} (/token /ui /healthz)");
@@ -1677,13 +2452,21 @@ async fn main() {
                 let l = tokio::net::TcpListener::bind(public_addr)
                     .await
                     .expect("bind public");
-                axum::serve(l, public).await
+                axum::serve(
+                    l,
+                    public.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
             },
             async move {
                 let l = tokio::net::TcpListener::bind(internal_addr)
                     .await
                     .expect("bind internal");
-                axum::serve(l, internal).await
+                axum::serve(
+                    l,
+                    internal.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
             }
         );
         pub_res.expect("serve public");
@@ -1742,5 +2525,201 @@ mod reason_tests {
             "mcp wants prod-db\n迁移前校验"
         );
         assert_eq!(ntfy_body("mcp", "prod-db", ""), "mcp wants prod-db");
+    }
+}
+
+#[cfg(test)]
+mod login_probe_tests {
+    use super::login_probe;
+
+    #[test]
+    fn explicit_host_port_wins() {
+        assert_eq!(
+            login_probe("10.0.1.11:22444", "https://auth.nas:22444/auth/v1"),
+            Some(("10.0.1.11".to_string(), 22444))
+        );
+    }
+
+    #[test]
+    fn https_issuer_uses_443_and_strips_path() {
+        assert_eq!(
+            login_probe("", "https://auth.example.com/auth/v1"),
+            Some(("auth.example.com".to_string(), 443))
+        );
+        assert_eq!(
+            login_probe("", "http://10.0.1.11:22444/auth/v1"),
+            Some(("10.0.1.11".to_string(), 22444))
+        );
+    }
+
+    #[test]
+    fn junk_disables_the_gate() {
+        assert_eq!(login_probe("", ""), None);
+        assert_eq!(login_probe("   ", ""), None);
+        // No scheme, no port: this is a host name, and the gate will simply
+        // fail to resolve it, which keeps the refusal (rather than no gate).
+        assert_eq!(
+            login_probe("", "not a url"),
+            Some(("not a url".to_string(), 80))
+        );
+    }
+}
+
+#[cfg(test)]
+mod collections_tests {
+    use super::*;
+
+    #[test]
+    fn empty_everything_means_not_configured() {
+        assert!(parse_collections("", "", "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn shorthand_keeps_working() {
+        let one = parse_collections("", "id-1", "AgentSecrets").unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].label, "AgentSecrets");
+        let named = parse_collections("", "id-1", "team").unwrap();
+        assert_eq!(named[0].label, "team");
+    }
+
+    #[test]
+    fn list_keeps_order_and_names() {
+        let v = parse_collections(" id-a : team , id-b:db ", "", "").unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].id.as_str(), v[0].label.as_str()), ("id-a", "team"));
+        assert_eq!((v[1].id.as_str(), v[1].label.as_str()), ("id-b", "db"));
+    }
+
+    #[test]
+    fn a_bare_id_gets_a_short_label() {
+        let v = parse_collections("0123456789abcdef", "", "").unwrap();
+        assert_eq!(v[0].label, "01234567");
+    }
+
+    #[test]
+    fn duplicates_and_delimiters_are_refused() {
+        assert!(parse_collections("a:team,a:db", "", "").is_err());
+        assert!(parse_collections("a:team,b:team", "", "").is_err());
+        assert!(parse_collections("a:team,b:TEAM", "", "").is_err());
+        assert!(parse_collections("a:te:am", "", "").is_err());
+        // A comma always starts a new entry, so it can never be part of a
+        // label: "a:te,am" is a label plus a bare id, not an error.
+        assert!(parse_collections("a:te,am", "", "").is_ok());
+        assert!(parse_collections(":team", "", "").is_err());
+        assert!(parse_collections("a,", "", "").is_err());
+    }
+
+    #[test]
+    fn at_most_eight() {
+        let raw = (0..9)
+            .map(|i| format!("id{i}:c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_collections(&raw, "", "").is_err());
+    }
+
+    #[test]
+    fn lookup_prefers_id_then_label_ignoring_case() {
+        let cfg = Config {
+            collections: vec![
+                Coll { id: "aaaaaaaa-1".into(), label: "team".into() },
+                Coll { id: "bbbbbbbb-2".into(), label: "DB".into() },
+            ],
+            ..base_cfg()
+        };
+        assert_eq!(cfg.default_coll().unwrap().label, "team");
+        assert_eq!(cfg.find_coll("aaaaaaaa-1").unwrap().label, "team");
+        assert_eq!(cfg.find_coll("db").unwrap().id, "bbbbbbbb-2");
+        assert_eq!(cfg.find_coll(" DB ").unwrap().id, "bbbbbbbb-2");
+        assert!(cfg.find_coll("nope").is_none());
+        assert_eq!(cfg.coll_labels(), "team, DB");
+    }
+
+    fn base_cfg() -> Config {
+        super::setup_state_tests::base()
+    }
+}
+
+#[cfg(test)]
+mod setup_state_tests {
+    use super::*;
+
+    pub(super) fn base() -> Config {
+        Config {
+            debug: false,
+            base_url: "http://127.0.0.1:9".into(),
+            email: String::new(),
+            password: String::new(),
+            org_id: "org".into(),
+            collections: vec![Coll { id: "col".into(), label: "x".into() }],
+            upstream_note: String::new(),
+            db_path: "/tmp/r.jsonl".into(),
+            gate_token: String::new(),
+            ui_user: "owner".into(),
+            ui_pass: "password1".into(),
+            approve_secret: "s3cret".into(),
+            public_base: "http://127.0.0.1:3200".into(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            user_key: String::new(),
+            auth_mode: "manual".into(),
+            once_ttl: 300,
+            request_ttl: 900,
+            port: 3200,
+            internal_port: 3201,
+            oidc_issuer: String::new(),
+            oidc_token_url: String::new(),
+            oidc_introspect_url: String::new(),
+            oidc_client_id: String::new(),
+            oidc_client_secret: String::new(),
+            auth_cache_secs: 60,
+            internal_token: String::new(),
+            vapid_private: String::new(),
+            vapid_subject: "mailto:a@b.c".into(),
+            push_ttl: 60,
+            push_path: "/tmp/p.jsonl".into(),
+            devices_path: "/tmp/d.jsonl".into(),
+            device_prefix: "wg".into(),
+            ntfy_public: "https://ntfy.sh".into(),
+            ntfy: ntfy::Ntfy::new("https://ntfy.sh".into(), String::new(), String::new(), false),
+            setup_path: "/tmp/setup.json".into(),
+            login_probe: None,
+            login_require_internal: false,
+            session_hours: 24,
+        }
+    }
+
+    #[test]
+    fn manual_mode_needs_no_vault_account() {
+        assert!(!base().needs_setup());
+    }
+
+    #[test]
+    fn account_mode_needs_an_email_and_a_secret() {
+        let mut c = base();
+        c.auth_mode = "account".into();
+        assert!(c.needs_setup());
+
+        c.email = "a@b.c".into();
+        assert!(c.needs_setup());
+
+        c.password = "pw".into();
+        assert!(!c.needs_setup());
+
+        c.password.clear();
+        c.user_key = "AAAA".into();
+        assert!(!c.needs_setup(), "a stored user key is enough to run");
+    }
+
+    #[test]
+    fn missing_org_or_placeholder_secret_still_blocks() {
+        let mut c = base();
+        c.org_id = String::new();
+        assert!(c.needs_setup());
+
+        let mut c = base();
+        c.approve_secret = "change-me-too".into();
+        assert!(c.needs_setup());
     }
 }

@@ -281,6 +281,14 @@ impl Pusher {
         self.vapid.as_ref().map(|v| v.public_key())
     }
 
+    /// Snapshot of every live subscription, for the device console.
+    pub fn subs(&self) -> Vec<Subscription> {
+        self.subs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn count(&self) -> usize {
         self.subs.lock().map(|s| s.len()).unwrap_or(0)
     }
@@ -329,38 +337,83 @@ impl Pusher {
         removed
     }
 
-    /// Send one JSON payload to every registered device.
-    /// Returns `(delivered, dropped, errors)`.
-    pub fn broadcast(&self, payload: &serde_json::Value) -> (usize, usize, Vec<String>) {
+    /// Push one payload to a single endpoint. `Err` carries the reason; the
+    /// caller decides whether to prune (see `broadcast`).
+    pub fn send_to(&self, endpoint: &str, payload: &serde_json::Value) -> Result<(), String> {
+        let vapid = match self.vapid.clone() {
+            Some(v) => v,
+            None => return Err("push disabled: no VAPID key".to_string()),
+        };
+        let sub = {
+            let subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            subs.iter()
+                .find(|s| s.endpoint == endpoint)
+                .cloned()
+                .ok_or_else(|| "unknown subscription".to_string())?
+        };
+        let body = payload.to_string();
+        send_one(&vapid, &sub, body.as_bytes(), self.ttl)
+    }
+
+    /// Per-endpoint outcome, so callers can attribute a failure to a device
+    /// row instead of only counting them.
+    pub fn broadcast_detailed(&self, payload: &serde_json::Value) -> Vec<(String, bool, String)> {
         let Some(vapid) = self.vapid.as_ref() else {
-            return (0, 0, vec!["push disabled: no VAPID key".into()]);
+            return vec![(String::new(), false, "push disabled: no VAPID key".into())];
         };
         let body = payload.to_string();
         let targets = match self.subs.lock() {
             Ok(s) => s.clone(),
             Err(e) => e.into_inner().clone(),
         };
-        let mut delivered = 0;
+        let mut out = Vec::with_capacity(targets.len());
         let mut dropped = Vec::new();
-        let mut errors = Vec::new();
         for sub in targets {
             match send_one(vapid, &sub, body.as_bytes(), self.ttl) {
-                Ok(()) => delivered += 1,
-                Err(e) if e.starts_with("gone") => dropped.push(sub.endpoint.clone()),
-                Err(e) => errors.push(e),
+                Ok(()) => out.push((sub.endpoint.clone(), true, String::new())),
+                Err(e) if e.starts_with("gone") => {
+                    dropped.push(sub.endpoint.clone());
+                    out.push((sub.endpoint.clone(), false, "订阅已失效".to_string()));
+                }
+                Err(e) => out.push((sub.endpoint.clone(), false, e)),
             }
         }
         for endpoint in &dropped {
             self.remove(endpoint);
         }
-        (delivered, dropped.len(), errors)
+        out
+    }
+
+    /// Send one JSON payload to every registered device.
+    /// Returns `(delivered, dropped, errors)`.
+    pub fn broadcast(&self, payload: &serde_json::Value) -> (usize, usize, Vec<String>) {
+        let report = self.broadcast_detailed(payload);
+        let delivered = report.iter().filter(|(_, ok, _)| *ok).count();
+        let dropped = report
+            .iter()
+            .filter(|(ep, ok, e)| !*ok && !ep.is_empty() && e == "订阅已失效")
+            .count();
+        let errors = report
+            .into_iter()
+            .filter(|(_, ok, e)| !*ok && !e.is_empty() && e != "订阅已失效")
+            .map(|(_, _, e)| e)
+            .collect();
+        (delivered, dropped, errors)
     }
 }
 
 fn send_one(vapid: &Vapid, sub: &Subscription, payload: &[u8], ttl: u32) -> Result<(), String> {
     let body = encrypt(sub, payload)?;
     let auth = vapid.authorization(&sub.endpoint)?;
+    // Build the connector explicitly: with `default-features = false` the
+    // default agent can end up as "no TLS backend", which turns every push
+    // service call into a local error instead of a network request.
+    let tls = native_tls::TlsConnector::builder()
+        .build()
+        .map(std::sync::Arc::new)
+        .map_err(|e| format!("tls init: {e}"))?;
     let agent = ureq::AgentBuilder::new()
+        .tls_connector(tls)
         .timeout_connect(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
         .build();

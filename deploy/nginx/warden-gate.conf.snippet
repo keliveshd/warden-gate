@@ -20,7 +20,9 @@ limit_req_zone  $binary_remote_addr zone=vb_approve:10m rate=30r/m;
 limit_conn_zone $binary_remote_addr zone=vb_conn:10m;
 
 server {
-    listen 22443 ssl;
+    # Public port placeholder. Point this at your own externally-mapped port;
+    # this repository never names the real one.
+    listen 443 ssl;
     http2 on;
     server_name broker.example.com;
 

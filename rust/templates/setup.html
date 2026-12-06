@@ -1,0 +1,113 @@
+{% extends "layout.html" %}
+{% block title %}初始化 · warden-gate{% endblock %}
+{% block body %}
+<div class="card wide" id="wiz"
+     data-token="{{ token }}"
+     data-coll="{{ coll }}"
+     data-label="{{ label }}"
+     data-org="{{ org }}">
+<h1>warden-gate 初始化</h1>
+<p class="sub">五步完成：选方案 → 连保险库 → 选范围 → 对外地址 → 确认保存。每一步都能退回改。</p>
+<ol class="steps" id="steps" aria-label="进度">
+  <li class="stepchip on" data-step="1"><span class="n">1</span><span class="t">选方案</span></li>
+  <li class="stepchip" data-step="2"><span class="n">2</span><span class="t">连接</span></li>
+  <li class="stepchip" data-step="3"><span class="n">3</span><span class="t">范围</span></li>
+  <li class="stepchip" data-step="4"><span class="n">4</span><span class="t">地址</span></li>
+  <li class="stepchip" data-step="5"><span class="n">5</span><span class="t">确认</span></li>
+</ol>
+<p id="step-status" class="hint" aria-live="polite"></p>
+
+<section class="step" data-step="1">
+  <h2>用哪种方式接入</h2>
+  <p class="hint">开始前准备好三样东西：<b>容器能访问到的 Vaultwarden 地址</b>、<b>组织里一个只读集合</b>、以及下面三种方案里任选一种的凭据。</p>
+  <fieldset class="modes" id="modes">
+    <legend>接入方案（三选一）</legend>
+    <label class="opt">
+      <input type="radio" name="auth_mode" value="account" checked>
+      <span><b>专用 gate 账号</b>
+        <span class="hint">在 Vaultwarden 里新建一个只读成员，把它的邮箱和口令交给向导，运行期由它自动登录；口令存进 SETUP_FILE（0600）。
+        agent 只看得到你勾选的集合，你的个人保险库连条目名字都看不到。</span></span>
+    </label>
+    <label class="opt">
+      <input type="radio" name="auth_mode" value="key">
+      <span><b>只保存派生密钥</b>
+        <span class="hint">口令只用这一次派生 64 字节 user key，落盘不含口令；必须同时给 API key，否则重启后换不到 token。
+        agent 能看到同第一种：只有勾选的集合。</span></span>
+    </label>
+    <label class="opt">
+      <input type="radio" name="auth_mode" value="manual">
+      <span><b>每次单独临时授权</b>
+        <span class="hint">不保存任何长期凭据，这里也不用填口令。每次同步前到审批台点「临时授权」输一次，重启即失效。</span></span>
+    </label>
+  </fieldset>
+  <p class="hint" id="mode-hint"></p>
+  <div class="row"><button data-next="2">下一步：连接</button></div>
+</section>
+
+<section class="step" data-step="2" hidden>
+  <h2>连接 Vaultwarden</h2>
+  <label for="host">Vaultwarden 地址</label>
+  <input id="host" value="{{ host }}" placeholder="http://vaultwarden:80" autocapitalize="off">
+  <label for="email"><span id="email-label">账号邮箱</span></label>
+  <input id="email" type="email" value="{{ email }}" placeholder="you@example.com" autocapitalize="off">
+  <div id="pass-field">
+    <label for="password"><span id="pass-label">口令</span>{% if has_pass %}<span class="badge">已配置</span>{% endif %}</label>
+    <input id="password" type="password" placeholder="{{ pass_placeholder }}" autocomplete="off">
+  </div>
+  <label class="check" id="needkey" hidden><input type="checkbox" id="has2fa">
+    <span>这个账号开启了两步验证或只允许 SSO（保存时必须给 API key）</span></label>
+  <div id="apikey-group" hidden>
+    <div class="row">
+      <div><label for="client_id">API key client_id</label>
+        <input id="client_id" placeholder="user.xxxxxxxx" autocapitalize="off"></div>
+      <div><label for="client_secret">client_secret</label>
+        <input id="client_secret" type="password" placeholder="API key 的 client_secret"></div>
+    </div>
+  </div>
+  <div class="row">
+    <button id="probe">测试连接并读取组织</button>
+    <button class="ghost" id="skip-probe">跳过测试</button>
+  </div>
+  <p id="probe-status" class="hint"></p>
+  <div class="row"><button class="ghost" data-back="1">上一步</button><button data-next="3">下一步：选范围</button></div>
+</section>
+
+<section class="step" data-step="3" hidden>
+  <h2>选组织与集合</h2>
+  <label for="org">组织</label>
+  <select id="org"></select>
+  <label>集合（agent 只能读勾选的这些，<b>第一个勾选的为默认</b>）</label>
+  <div id="colls" class="colls"></div>
+  <p class="hint">每个集合都要一个显示名（label），MCP 里就用它指定集合。没读回列表时这里会留一行手填。</p>
+  <div class="row">
+    <button class="ghost" data-back="2">上一步</button>
+    <button data-next="4">下一步：对外地址</button>
+  </div>
+</section>
+
+<section class="step" data-step="4" hidden>
+  <h2>对外访问地址</h2>
+  <label for="public_base">对外访问地址（审批链接里用的那个）</label>
+  <input id="public_base" value="{{ public_base }}" autocapitalize="off">
+  <p class="hint">形如 <span class="mono">https://gate.example.com</span>，决定审批链接和 cookie 的 Secure 标记。</p>
+  <div class="row">
+    <button class="ghost" data-back="3">上一步</button>
+    <button data-next="5">下一步：确认</button>
+  </div>
+</section>
+
+<section class="step" data-step="5" hidden>
+  <h2>确认并保存</h2>
+  <p class="sub">确认后写入 <span class="mono">{{ setup_path }}</span>，进程随即重启。</p>
+  <dl id="summary" class="hint"></dl>
+  <div class="row">
+    <button class="ghost" data-back="4">上一步</button>
+    <button id="save">保存并重启</button>
+  </div>
+  <p id="save-status" class="hint"></p>
+</section>
+
+<footer>本请求已放行（{{ access_note }}）· 向导只在初始化状态下可用</footer>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/ui/setup.js" defer></script>{% endblock %}

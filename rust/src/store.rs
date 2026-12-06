@@ -25,6 +25,12 @@ pub struct Request {
     pub used_at: u64,
     #[serde(default)]
     pub agent: String,
+    /// Which collection the request was filed against. Empty on rows written
+    /// before 0.5, which means "the only one that existed then".
+    #[serde(default)]
+    pub collection_id: String,
+    #[serde(default)]
+    pub collection_label: String,
     /// Which channel settled the request: `web`, `ntfy:<device>` or `push`.
     #[serde(default)]
     pub decided_by: String,
@@ -167,6 +173,8 @@ mod tests {
             decided_at: 0,
             used_at: 0,
             agent: "test".to_string(),
+            collection_id: "col-1".to_string(),
+            collection_label: "team".to_string(),
         }
     }
 

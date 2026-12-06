@@ -1,0 +1,75 @@
+{% extends "layout.html" %}
+{% block title %}warden-gate · 设备{% endblock %}
+{% block main_class %}app{% endblock %}
+{% block body %}
+<div class="top">
+  <div><h1>设备与通道</h1>
+  <div class="meta">两条通道并存：ntfy（独立 topic，可吊销/换）· Web Push（PWA，iOS 16.4+ 走 APNs）</div></div>
+  <nav class="tabs"><a href="/ui">审批台</a><a class="on" href="/ui/devices">设备</a><a href="/ui/reset">设置</a>
+  <button class="icon-btn" data-theme-toggle type="button" aria-label="切换深浅色">◐</button></nav>
+</div>
+{% if !toast.is_empty() %}<div class="toast" role="status">{{ toast }}</div>{% endif %}
+<div class="sec-head"><h2>已绑定</h2></div>
+{% for d in rows %}
+<div class="dev">
+<div class="dev-head"><span class="dev-name">{{ d.name }}</span>
+  <span class="badge">{{ d.channel }}</span>
+  {% if d.revoked %}<span class="badge err">已吊销</span>
+  {% else if d.push %}<span class="badge ok">已订阅</span>
+  {% else %}<span class="badge ok">在线</span>{% endif %}</div>
+<div class="dev-body">
+  <div class="dev-meta">
+    <div class="kv"><span>主人</span><div>{{ d.owner }}</div></div>
+    <div class="kv"><span>已发送</span><div>{{ d.sends }} 次</div></div>
+    {% if !d.err.is_empty() %}<small class="err">{{ d.err }}</small>{% endif %}
+  </div>
+  <div class="dev-qr">
+  {% if d.push %}
+    <small class="mono deep">{{ d.host_only }}</small><br><small>PWA 安装 · 浏览器直连推送服务</small>
+  {% else %}
+    <img class="qr" src="/ui/qr?dev={{ d.id }}" alt="绑定二维码"><br>
+    <small class="mono deep" data-copy="{{ d.ntfy_url }}" title="点击复制">ntfy://{{ d.host }}</small><br>
+    <small class="mono deep" data-copy="{{ d.topic }}" title="点击复制">{{ d.topic }}</small>
+  {% endif %}
+  </div>
+</div>
+<div class="dev-acts">
+{% if d.revoked %}
+  <form method="post" action="/ui/devices/restore"><input type="hidden" name="id" value="{{ d.id }}"><button class="btn ghost" type="submit">恢复</button></form>
+{% else if d.push %}
+  <form method="post" action="/ui/devices/test"><input type="hidden" name="id" value="{{ d.id }}"><button class="btn ghost" type="submit">测试推送</button></form>
+  <form method="post" action="/ui/devices/revoke"><input type="hidden" name="id" value="{{ d.id }}"><button class="btn danger" type="submit">吊销</button></form>
+{% else %}
+  <form method="post" action="/ui/devices/test"><input type="hidden" name="id" value="{{ d.id }}"><button class="btn ghost" type="submit">测试</button></form>
+  <form method="post" action="/ui/devices/revoke"><input type="hidden" name="id" value="{{ d.id }}"><button class="btn danger" type="submit">吊销</button></form>
+  <form method="post" action="/ui/devices/rotate"><input type="hidden" name="id" value="{{ d.id }}"><button class="btn ghost" type="submit">换 topic</button></form>
+{% endif %}
+</div>
+</div>
+{% endfor %}
+{% if rows.is_empty() %}
+<div class="empty">
+<div class="e-ico" aria-hidden="true">＋</div>
+<strong>还没有绑定设备</strong>
+<p>批准请求要靠一条能响的通道：安卓用 ntfy 扫码最快；iPhone 把 /ui 装成 PWA 后开启推送。
+下面两步任选其一，绑定完回来这里就能看到。</p>
+</div>
+{% endif %}
+<div class="card" style="margin-top:var(--s5)">
+<div class="sec-head" style="margin-top:0"><h2>绑定新设备</h2></div>
+<form method="post" action="/ui/devices/add">
+  <label class="field"><span>名称</span><input name="name" placeholder="Pixel 9" required></label>
+  <label class="field"><span>主人</span><input name="owner" placeholder="可留空"></label>
+  <button type="submit" class="btn block">生成 topic 与二维码</button>
+</form>
+<p class="hint">安卓：用手机 ntfy 应用扫二维码，或在应用内添加订阅并填入上面的 topic。</p>
+<div class="sec-head"><h2>PWA（iPhone 推荐）</h2></div>
+<ol class="hint" style="padding-left:1.1rem;line-height:1.8">
+  <li>iPhone Safari 打开本控制台并登录。</li>
+  <li>点分享 → <b>添加到主屏幕</b>，再从图标启动（不是 Safari 标签页）。</li>
+  <li>审批台点 <b>开启推送</b> 并允许通知。</li>
+  <li>回到这里刷新：这台 iPhone 会自动出现在上面，通道显示 Web Push。</li>
+</ol>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/ui/app.js" defer></script>{% endblock %}
