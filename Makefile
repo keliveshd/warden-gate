@@ -24,6 +24,12 @@ fmt: ## Format the Rust sources
 test: ## Run the Rust test suite
 	cd rust && $(CARGO) test
 
+flows: ## Run the black-box flow suite (needs docker; IMAGE=... to override)
+	IMAGE=$(IMAGE) ./scripts/flows.sh
+
+publish: ## Push the built image (REPO=you/warden-gate; DRY=1 to preview)
+	REPO=$(REPO) ./scripts/publish.sh $(if $(DRY),--dry-run,)
+
 test-legacy: ## Run the legacy Python broker tests
 	$(PY) -m pytest -q
 

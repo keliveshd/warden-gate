@@ -1,0 +1,141 @@
+name: docker
+
+# Publishes a multi-arch image.
+#
+# Triggers: a `v*` tag, or the manual button.
+#
+# Registries:
+#   * ghcr.io/<owner>/<repo>      — always, using the job's GITHUB_TOKEN
+#   * docker.io/<owner>/<repo>    — only when these repository secrets exist:
+#                                   DOCKERHUB_USERNAME + DOCKERHUB_TOKEN
+#                                   (an access token with read/write scope,
+#                                   never the account password)
+#
+# Docker Hub is convenient for `docker pull`, but anonymous pulls are rate
+# limited per IP; GHCR has no such limit for public packages and is the better
+# default when the NAS sits behind one NAT address.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push to the registries (GHCR needs no secrets; Docker Hub needs them)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  BUILD_CONTEXT: rust
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Work out tags and whether we may push
+        id: meta
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -eu
+          version=$(awk -F'"' '/^version/ {print $2; exit}' rust/Cargo.toml)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ref="${GITHUB_REF_NAME#v}"
+            if [ "$ref" != "$version" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+              exit 1
+            fi
+          fi
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          name=$(echo "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')
+
+          push=true
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "${{ inputs.push }}" != "true" ]; then
+            push=false
+          fi
+
+          tags="ghcr.io/${owner}/${name}:${version}"$'\n'"ghcr.io/${owner}/${name}:latest"
+          if [ -n "$DOCKERHUB_TOKEN" ]; then
+            tags="${tags}"$'\n'"${owner}/${name}:${version}"$'\n'"${owner}/${name}:latest"
+            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DOCKERHUB_TOKEN is not set — publishing to GHCR only"
+          fi
+
+          {
+            echo "version=${version}"
+            echo "push=${push}"
+            echo "tags<<EOF"
+            echo "${tags}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: steps.meta.outputs.push == 'true' && steps.meta.outputs.dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: ${{ env.BUILD_CONTEXT }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # "Published" means pullable and healthy, not merely uploaded.
+      - name: Smoke test the pushed image
+        if: steps.meta.outputs.push == 'true'
+        run: |
+          set -eu
+          ref="ghcr.io/$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')/$(echo "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]'):${{ steps.meta.outputs.version }}"
+          docker run -d --name smoke -p 3200:3200 "$ref"
+          for i in $(seq 1 30); do
+            if curl -fsS localhost:3200/healthz | grep -q '"status":"ok"'; then
+              echo "healthz ok after ${i}s from $ref"
+              docker rm -f smoke
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::healthz did not answer within 30s"
+          docker logs smoke || true
+          docker rm -f smoke
+          exit 1
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo "### docker image"
+            echo ""
+            echo "| | |"
+            echo "| version | \`${{ steps.meta.outputs.version }}\` |"
+            echo "| pushed | \`${{ steps.meta.outputs.push }}\` |"
+            echo "| docker hub | \`${{ steps.meta.outputs.dockerhub }}\` |"
+            echo "| digest | \`${{ steps.build.outputs.digest }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

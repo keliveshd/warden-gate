@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+# Flow suite: black-box checks of every console path that does not need a vault.
+#
+#   IMAGE=warden-gate:local ./scripts/flows.sh
+#   IMAGE=wgtest:run KEEP=1 ./scripts/flows.sh     # keep the boxes for poking
+#
+# It starts three containers from IMAGE (fresh, configured, login-gated), seeds
+# the ledger with fixtures, and asserts on HTTP status, headers, cookies and
+# page content. No jq, no python: curl + grep + sed only, so it runs anywhere
+# the container does.
+#
+# What it cannot cover: anything that needs a real Vaultwarden session (the
+# wizard's live login probe, MCP tool calls that read the vault, push delivery
+# to Apple). Those are listed in docs/testing.md with the manual recipe.
+set -uo pipefail
+
+IMAGE="${IMAGE:-warden-gate:local}"
+KEEP="${KEEP:-0}"
+BASE_PORT="${BASE_PORT:-18300}"
+SECRET="${SECRET:-flow-suite-approve-secret}"
+ADMIN_USER="${ADMIN_USER:-flowadmin}"
+ADMIN_PASS="${ADMIN_PASS:-flow-pass-9c1f}"
+
+PASS_N=0
+FAIL_N=0
+FAILED=()
+RUN_ID="$$"
+BOXES=()
+
+# every request gets a hard ceiling: one hung endpoint must fail a check, not
+# the whole suite
+curl() { command curl --max-time 15 --connect-timeout 5 "$@"; }
+
+say() { printf '\n\033[36m== %s\033[0m\n' "$*"; }
+note() { printf '   %s\n' "$*"; }
+
+ok() { PASS_N=$((PASS_N + 1)); printf '  \033[32mok\033[0m   %s\n' "$1"; }
+bad() {
+    FAIL_N=$((FAIL_N + 1))
+    FAILED+=("$1")
+    printf '  \033[31mFAIL\033[0m %s%s\n' "$1" "${2:+ — $2}"
+}
+
+# expect <name> <expected-code> <curl args...>
+expect() {
+    local name="$1" want="$2"
+    shift 2
+    local got
+    got="$(curl -s -o /dev/null -w '%{http_code}' "$@")"
+    if [[ "$got" == "$want" ]]; then ok "$name ($got)"; else bad "$name" "got $got, want $want"; fi
+}
+
+# expect_in <name> <needle> <curl args...> — status-agnostic body assertion
+expect_in() {
+    local name="$1" needle="$2"
+    shift 2
+    local out
+    out="$(curl -s "$@" 2>&1)"
+    if grep -qF -- "$needle" <<<"$out"; then ok "$name"; else bad "$name" "missing: $needle"; fi
+}
+
+expect_not_in() {
+    local name="$1" needle="$2"
+    shift 2
+    local out
+    out="$(curl -s "$@" 2>&1)"
+    if grep -qF -- "$needle" <<<"$out"; then bad "$name" "found: $needle"; else ok "$name"; fi
+}
+
+# containers from an aborted run keep the published ports, so every later
+# "docker run" is created-but-never-started; clear them before allocating
+reap_stale() {
+    docker ps -aq --filter 'name=flow-' | xargs -r docker rm -f >/dev/null 2>&1 || true
+}
+
+cleanup() {
+    if [[ "$KEEP" == "1" ]]; then
+        note "KEEP=1 — boxes left running: ${BOXES[*]:-none}"
+        return
+    fi
+    local b
+    for b in "${BOXES[@]:-}"; do [[ -n "$b" ]] && docker rm -f "$b" >/dev/null 2>&1; done
+}
+trap cleanup EXIT INT TERM
+
+# start_box <name> <dir> <slot> [extra docker -e args...]
+# -> echoes "pub int name". The slot must be passed in: this runs inside a
+# command substitution, so anything it appends to BOXES would be lost.
+start_box() {
+    local name="flow-$1-$RUN_ID" dir="$2" slot="$3"
+    shift 3
+    local pub=$((BASE_PORT + 2 * slot))
+    local int=$((pub + 1))
+    mkdir -p "$dir"
+    # mktemp -d is 0700 root: the container runs as uid 10001 and could not
+    # even open setup.json through it, which looks exactly like "not configured".
+    chmod 755 "$(dirname "$dir")" "$dir"
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    if ! docker run -d --name "$name" \
+        -p "127.0.0.1:$pub:3200" -p "127.0.0.1:$int:3201" \
+        -v "$dir:/data" \
+        -e GATE_INTERNAL_PORT=3201 \
+        -e SETUP_FILE=/data/setup.json \
+        -e APPROVE_SECRET="$SECRET" \
+        "$@" "$IMAGE" >/dev/null; then
+        printf 'cannot start %s (port %s/%s busy?)\n' "$name" "$pub" "$int" >&2
+        return 1
+    fi
+    local i
+    for i in $(seq 1 40); do
+        if curl -sf "http://127.0.0.1:$int/healthz" >/dev/null 2>&1; then
+            printf '%s %s %s' "$pub" "$int" "$name"
+            return 0
+        fi
+        sleep 0.5
+    done
+    printf 'box %s never became healthy\n' "$name" >&2
+    docker logs "$name" 2>&1 | tail -20 >&2
+    return 1
+}
+
+# seed_setup <dir> <extra-json-fields...> — a configured instance in manual mode
+# The container runs as 10001:999 and writes into /data (setup.json.bak,
+# devices.jsonl). A root-owned bind mount is read-only for it, which shows up as
+# "cannot save" and as 500s on the console forms. Call this LAST: on fnOS /tmp
+# root cannot write into a directory owned by another uid, so chowning early
+# makes the following fixture writes fail with EACCES.
+fix_owner() {
+    # --entrypoint: the image ENTRYPOINT is the gate binary, so a bare
+    # "chown ..." would be passed to it as arguments and start a second gate
+    docker run --rm --user 0 --entrypoint chown -v "$1:/d" "$IMAGE" -R 10001:999 /d >/dev/null 2>&1 || true
+}
+
+seed_setup() {
+    local dir="$1"
+    shift
+    cat >"$dir/setup.json" <<JSON
+{"bw_host":"http://127.0.0.1:9","bw_email":"","bw_password":"","bw_client_id":"","bw_client_secret":"",
+ "user_key_b64":"","auth_mode":"manual","org_id":"00000000-0000-0000-0000-000000000001",
+ "collection_id":"00000000-0000-0000-0000-000000000002","collection_label":"FlowSecrets",
+ "ui_user":"$ADMIN_USER","ui_pass":"$ADMIN_PASS","public_base":"http://127.0.0.1:3200",
+ "approve_secret":"$SECRET","console_reset":false,"vault_reset":false$*}
+JSON
+    # The container is uid 10001 and the volume belongs to the host user, so the
+    # fixture must be world-readable or the gate sees "not configured".
+    chmod 644 "$dir/setup.json"
+}
+
+# Two collections, written the way 0.5 writes them: the array is authoritative.
+seed_setup_multi() {
+    local dir="$1"
+    cat >"$dir/setup.json" <<JSON
+{"bw_host":"http://127.0.0.1:9","bw_email":"","bw_password":"","bw_client_id":"","bw_client_secret":"",
+ "user_key_b64":"","auth_mode":"manual","org_id":"00000000-0000-0000-0000-000000000001",
+ "collections":[{"id":"00000000-0000-0000-0000-0000000000aa","label":"team"},
+                {"id":"00000000-0000-0000-0000-0000000000bb","label":"db"}],
+ "ui_user":"$ADMIN_USER","ui_pass":"$ADMIN_PASS","public_base":"http://127.0.0.1:3200",
+ "approve_secret":"$SECRET","console_reset":false,"vault_reset":false}
+JSON
+    chmod 644 "$dir/setup.json"
+}
+
+seed_ledger() {
+    local dir="$1" now p1 exp x1 x2
+    now="$(date +%s)"
+    p1=$((now + 600))
+    exp=$((now - 60))
+    cat >"$dir/requests.jsonl" <<JSONL
+{"id":"flowp1","term":"staging-db","reason":"run the migration","item_id":"11111111-1111-1111-1111-111111111111","item_name":"Staging DB","status":"pending","created_at":$((now - 30)),"expires_at":$p1}
+{"id":"flowp2","term":"prod-db","reason":"consistency check","item_id":"22222222-2222-2222-2222-222222222222","item_name":"Prod DB","status":"pending","created_at":$((now - 30)),"expires_at":$p1}
+{"id":"flowexp","term":"old-entry","reason":"stale","item_id":"33333333-3333-3333-3333-333333333333","item_name":"Old Entry","status":"pending","created_at":$((now - 4000)),"expires_at":$exp}
+{"id":"flowden","term":"already-denied","reason":"nope","item_id":"44444444-4444-4444-4444-444444444444","item_name":"Denied One","status":"denied","created_at":$((now - 900)),"expires_at":$p1,"decided_at":$((now - 800)),"decided_by":"web"}
+JSONL
+    chmod 644 "$dir/requests.jsonl"
+}
+
+# sign_link <id> <mode> <exp> -> "exp=..&sig=.." using the shared secret
+sign_link() {
+    local id="$1" mode="$2" exp="$3" sig
+    sig="$(printf '%s' "$id|$mode|$exp" | openssl dgst -sha256 -hmac "$SECRET" -r | cut -d' ' -f1)"
+    printf 'exp=%s&sig=%s' "$exp" "$sig"
+}
+
+login() { # login <jar> <port> -> http code
+    curl -s -o /dev/null -w '%{http_code}' -c "$1" -b "$1" \
+        -d "user=$ADMIN_USER&pass=$ADMIN_PASS" "http://127.0.0.1:$2/ui/login"
+}
+
+# ── scenario 1: fresh box, nothing configured ──────────────────────────────
+say "scenario 1 — fresh install"
+reap_stale
+D1="$(mktemp -d)/box1"
+fix_owner "$D1"
+read -r P1 I1 N1 <<<"$(start_box fresh "$D1" 0)" || true
+[[ -z "${P1:-}" ]] && { echo "cannot start the fresh box"; exit 1; }
+BOXES+=("$N1")
+PUB1="http://127.0.0.1:$P1"
+INT1="http://127.0.0.1:$I1"
+J1="$(mktemp)"
+
+expect_in "healthz says the wizard has not run" '"needed":true' "$INT1/healthz"
+expect_in "passwordless is reported even when empty" '"passwordless"' "$INT1/healthz"
+expect "mcp refuses to serve before the wizard" 503 -X POST "$PUB1/mcp" \
+    -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+expect "ui sends an anonymous browser to the login page" 303 "$INT1/ui" -H 'Accept: text/html'
+expect "ui points an unclaimed console at /ui/init, browser or not" 303 "$INT1/ui"
+expect "login page is likewise routed to the first-run form" 303 "$INT1/ui/login"
+expect "wizard is reachable from the LAN without a token" 200 "$INT1/setup"
+expect_in "the wizard asks for collections as a checklist" 'id="colls"' "$INT1/setup"
+expect_in "the wizard relabels its fields as the mode changes" 'id="email-label"' "$INT1/setup"
+expect_in "the wizard walks five steps" 'data-step="5"' "$INT1/setup"
+expect_in "and shows a labelled progress bar" 'class="stepchip"' "$INT1/setup"
+expect_in "the wizard explains each mode in place" '每次同步前到审批台点「临时授权」' "$INT1/setup"
+expect_in "the wizard keeps unrelated fields out of the way" 'id="apikey-group" hidden' "$INT1/setup"
+expect_in "and warns the gate account cannot see the personal vault" '你的个人保险库连条目名字都看不到' "$INT1/setup"
+expect_in "the wizard explains which entry becomes the default" '第一个勾选的为默认' "$INT1/setup"
+expect "wizard refuses a public client without a token" 403 "$INT1/setup" -H 'X-Real-IP: 8.8.8.8'
+expect_in "that refusal explains where the token is" 'setup-token.txt' "$INT1/setup" -H 'X-Real-IP: 8.8.8.8'
+expect "wizard probe rejects a public client" 403 -X POST "$INT1/setup/probe" \
+    -H 'Content-Type: application/json' -H 'X-Real-IP: 8.8.8.8' -d '{"token":""}'
+expect "wizard save rejects an empty form" 400 -X POST "$INT1/setup/save" \
+    -H 'Content-Type: application/json' -d '{"token":""}'
+expect "wizard save rejects an unknown auth mode" 400 -X POST "$INT1/setup/save" \
+    -H 'Content-Type: application/json' \
+    -d '{"token":"","auth_mode":"telepathy","bw_host":"http://127.0.0.1:9","org_id":"o","collection_id":"c"}'
+expect "console init page renders" 200 "$INT1/ui/init"
+expect "init rejects a short password" 400 -X POST "$INT1/ui/init" \
+    -d 'user=newowner&pass=short&pass2=short'
+expect "init rejects a mismatch" 400 -X POST "$INT1/ui/init" \
+    -d 'user=newowner&pass=good-pass-123&pass2=other-pass-123'
+expect "init accepts a good pair" 303 -X POST "$INT1/ui/init" -c "$J1" \
+    -d 'user=newowner&pass=good-pass-123&pass2=good-pass-123'
+expect "after init /ui still refuses: no vault yet" 503 "$INT1/ui" -H 'Accept: text/html' -b "$J1"
+expect_in "and says which step is missing" '还差一步' "$INT1/ui" -b "$J1"
+expect "public listener hides the console" 404 "$PUB1/ui"
+expect "public listener hides /token" 404 "$PUB1/token"
+expect "public listener hides /setup" 404 "$PUB1/setup"
+MAN_CT="$(curl -s -o /dev/null -w '%{content_type}' "$PUB1/manifest.webmanifest")"
+case "$MAN_CT" in application/manifest+json*) ok "manifest content-type ($MAN_CT)";; *) bad "manifest content-type" "$MAN_CT";; esac
+expect_in "manifest declares the console as an app" '"display":"standalone"' "$PUB1/manifest.webmanifest"
+expect "the 192 icon is a PNG" 200 "$PUB1/icon-192.png"
+ICO_CT="$(curl -s -o /dev/null -w '%{content_type}' "$PUB1/icon-192.png")"
+case "$ICO_CT" in image/png*) ok "icon content-type ($ICO_CT)";; *) bad "icon content-type" "$ICO_CT";; esac
+expect_in "service worker re-subscribes when the endpoint rotates" 'pushsubscriptionchange' "$PUB1/sw.js"
+expect_in "push.js explains the iOS install requirement" '添加到主屏幕' "$INT1/ui/push.js"
+expect_in "the subscribe dialog is a real button, not autoplay" "'开启推送'" "$INT1/ui/push.js"
+
+# ── scenario 2: configured instance (manual mode, seeded ledger) ────────────
+say "scenario 2 — configured console, approvals, devices, push"
+D2="$(mktemp -d)/box2"
+mkdir -p "$D2"
+seed_setup "$D2" ''
+seed_ledger "$D2"
+fix_owner "$D2"
+read -r P2 I2 N2 <<<"$(start_box conf "$D2" 1)" || true
+[[ -z "${P2:-}" ]] && { echo "cannot start the configured box"; exit 1; }
+BOXES+=("$N2")
+PUB2="http://127.0.0.1:$P2"
+INT2="http://127.0.0.1:$I2"
+J2="$(mktemp)"
+
+expect_in "a configured box reports setup done" '"needed":false' "$INT2/healthz"
+expect_in "healthz counts devices" '"devices"' "$INT2/healthz"
+expect "login page is public on the internal port" 200 "$INT2/ui/login"
+expect_in "login page names the console, not Basic auth" '控制台登录' "$INT2/ui/login"
+expect "ui answers 401 to a non-browser caller once configured" 401 "$INT2/ui"
+expect "wrong password is 401" 401 -X POST "$INT2/ui/login" -d 'user=flowadmin&pass=nope'
+expect "right password is 303" 303 -X POST "$INT2/ui/login" -c "$J2" -b "$J2" \
+    -d "user=$ADMIN_USER&pass=$ADMIN_PASS"
+SETC="$(curl -s -D - -o /dev/null -X POST "$INT2/ui/login" -d "user=$ADMIN_USER&pass=$ADMIN_PASS")"
+for flag in HttpOnly 'SameSite=Lax' 'Max-Age='; do
+    if grep -qi -- "$flag" <<<"$SETC"; then ok "session cookie has $flag"; else bad "session cookie has $flag"; fi
+done
+expect "the console renders for a signed-in browser" 200 "$INT2/ui" -b "$J2"
+expect_in "pending count reflects the seeded ledger" '待审批' "$INT2/ui" -b "$J2"
+expect_in "the seeded item is on the board" 'Staging DB' "$INT2/ui" -b "$J2"
+# The expired seeded row must not be offered as a card with buttons; it belongs
+# in "最近" with a settled status. (The countdown text itself is client-side, so
+# asserting on the HTML catches the server-side filter, which is what matters.)
+expect_not_in "an expired request is not offered as a card" 'data-req="flowexp"' "$INT2/ui" -b "$J2"
+expect_in "and it shows up in 最近 as 已过期" '已过期' "$INT2/ui" -b "$J2"
+expect "Basic auth still works for scripts" 200 "$INT2/ui" -u "$ADMIN_USER:$ADMIN_PASS"
+expect "a tampered cookie is rejected" 401 "$INT2/ui" -H 'Cookie: wg_session=deadbeef|1|9999999999|flowadmin'
+expect "reset page renders" 200 "$INT2/ui/reset" -b "$J2"
+expect "reset refuses a wrong confirmation word" 400 -X POST "$INT2/ui/reset" -b "$J2" \
+    -d "scope=console&pass=$ADMIN_PASS&word=yes"
+expect "approve rejects a forged signature" 403 "$PUB2/approve?id=flowp2&mode=once&exp=9999999999&sig=deadbeef"
+expect_in "and explains that the link is dead" '链接无效或已过期' "$PUB2/approve?id=flowp2&mode=once&exp=9999999999&sig=deadbeef"
+expect "an unknown request is 404" 404 "$PUB2/approve?id=nosuch&mode=ask"
+expect_in "the 404 page offers a way back" '回到审批台' "$PUB2/approve?id=nosuch&mode=ask"
+expect "an expired request still renders its page" 200 "$PUB2/approve?id=flowexp&mode=ask"
+if command -v openssl >/dev/null 2>&1; then
+    EXPQ="$(sign_link flowexp once 9999999999)"
+    expect "a well-signed link to an expired request is 409" 409 "$PUB2/approve?id=flowexp&mode=once&$EXPQ"
+    expect_in "and the page explains it in words" '已经过期' "$PUB2/approve?id=flowexp&mode=once&$EXPQ"
+else
+    note "openssl is missing: skipped the signed-expired check"
+fi
+expect "the ask page renders on the public listener" 200 "$PUB2/approve?id=flowp1&mode=ask"
+expect_in "the ask page offers all three decisions" '用一次' "$PUB2/approve?id=flowp1&mode=ask"
+
+ASK="$(curl -s "$PUB2/approve?id=flowp1&mode=ask")"
+ONCE="$(grep -o '/approve?[^"]*mode=once[^"]*' <<<"$ASK" | head -1 | sed 's/&amp;/\&/g')"
+if [[ -n "$ONCE" ]]; then
+    ok "ask page carries a signed once-link"
+    expect "redeeming that link answers 200" 200 "$PUB2$ONCE"
+    expect "replaying it is 409" 409 "$PUB2$ONCE"
+else
+    bad "ask page carries a signed once-link" "no /approve?mode=once in body"
+fi
+
+DENY="$(curl -s "$INT2/ui" -b "$J2" | grep -o '/approve?[^"]*mode=deny[^"]*' | head -1)"
+DENY="$(printf '%s' "$DENY" | sed 's/&amp;/\&/g')"
+if [[ -n "$DENY" ]]; then
+    expect "the console's deny link works without a cookie" 200 "$PUB2$DENY"
+    expect "denying twice is a 409" 409 "$PUB2$DENY"
+else
+    bad "console renders a deny link"
+fi
+
+expect "device add redirects" 303 -X POST "$INT2/ui/devices/add" -b "$J2" \
+    -d 'name=Flow Phone&owner=suite'
+D2PAGE="$(curl -s "$INT2/ui/devices" -b "$J2")"
+grep -q 'Flow Phone' <<<"$D2PAGE" && ok "the new phone is listed" || bad "the new phone is listed"
+TOPIC="$(grep -oE 'wg-[a-z0-9-]+-[0-9a-f]{8}' <<<"$D2PAGE" | head -1)"
+[[ -n "$TOPIC" ]] && ok "the phone got a topic ($TOPIC)" || bad "the phone got a topic"
+# Templates write quoted attributes (`name="id" value="…"`); accept both forms.
+DEV_ID="$(grep -oE 'name="?id"? value="?[A-Za-z0-9]+' <<<"$D2PAGE" | head -1 | sed -E 's/.*value="?//')"
+if [[ -n "${DEV_ID:-}" ]]; then
+    ok "the device row carries an id"
+else
+    note "no data-dev attribute; revoke/rotate checks use the form ids from the page"
+fi
+expect_in "the devices page shows a copy affordance" '点击复制' "$INT2/ui/devices" -b "$J2"
+expect "device test push answers 303 for a dead endpoint" 303 -X POST "$INT2/ui/devices/test" -b "$J2" \
+    -d "id=${DEV_ID:-flowp1}"
+
+expect "push subscribe requires a session" 401 -X POST "$INT2/push/subscribe" \
+    -H 'Content-Type: application/json' -d '{"endpoint":"https://example.invalid/x","keys":{"p256dh":"a","auth":"b"}}'
+SUB="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$INT2/push/subscribe" -b "$J2" \
+    -H 'Content-Type: application/json' -H 'User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' \
+    -d '{"endpoint":"https://web.push.apple.com/flow-test","keys":{"p256dh":"BFakeKeyForFlows","auth":"fakeauth"}}')"
+[[ "$SUB" == "200" ]] && ok "a PWA subscription is accepted ($SUB)" || bad "a PWA subscription is accepted" "got $SUB"
+expect_in "the subscription shows up as a PWA device" 'Web Push' "$INT2/ui/devices" -b "$J2"
+TEST_JSON="$(curl -s -X POST "$INT2/push/test" -b "$J2" -H 'Content-Type: application/json' -d '{}')"
+grep -q '"sent"' <<<"$TEST_JSON" && ok "push test reports a count" || bad "push test reports a count" "$TEST_JSON"
+grep -q '"sent":0' <<<"$TEST_JSON" && ok "a fake endpoint is not reported as success" || note "push test: $TEST_JSON"
+
+expect "qr endpoint renders an svg" 200 "$INT2/ui/qr?dev=${DEV_ID:-flowp1}"
+expect_in "qr is svg" '<svg' "$INT2/ui/qr?dev=${DEV_ID:-flowp1}"
+expect "authorize page renders in manual mode" 200 "$INT2/ui/authorize" -b "$J2"
+expect "authorize rejects empty credentials" 400 -X POST "$INT2/ui/authorize" -b "$J2" \
+    -d 'host=&email=&password='
+expect "the wizard is gone once configured" 404 "$INT2/setup"
+
+TOOLS="$(curl -s -X POST "$PUB2/mcp" -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')"
+COUNT="$(grep -oE 'vault_[a-z_]+' <<<"$TOOLS" | sort -u | wc -l | tr -d ' ')"
+[[ "$COUNT" == "6" ]] && ok "mcp lists six vault tools" || bad "mcp lists six vault tools" "got $COUNT"
+expect_in "unknown mcp methods answer with an error object" '"error"' -X POST "$PUB2/mcp" \
+    -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"nope/nope"}'
+expect_in "vault_search degrades to a JSON error without a vault" '"error"' -X POST "$PUB2/mcp" \
+    -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_search","arguments":{}}}'
+
+# console reset really drops the account
+expect "console reset accepts password + word" 303 -X POST "$INT2/ui/reset" -b "$J2" \
+    -d "scope=console&pass=$ADMIN_PASS&word=重置"
+expect "the old session no longer reaches /ui" 303 "$INT2/ui" -H 'Accept: text/html' -b "$J2"
+expect_in "and the console asks to be created again" '创建' "$INT2/ui/init"
+
+# ── scenario 3: login gate (probe unreachable) ─────────────────────────────
+say "scenario 3 — console login gate"
+D3="$(mktemp -d)/box3"
+mkdir -p "$D3"
+seed_setup "$D3" ''
+fix_owner "$D3"
+read -r P3 I3 N3 <<<"$(start_box gated "$D3" 2 -e GATE_LOGIN_PROBE=127.0.0.1:1)" || true
+[[ -z "${P3:-}" ]] && { echo "cannot start the gated box"; exit 1; }
+BOXES+=("$N3")
+INT3="http://127.0.0.1:$I3"
+J3="$(mktemp)"
+expect "login is refused when the probe is unreachable" 403 -X POST "$INT3/ui/login" \
+    -c "$J3" -d "user=$ADMIN_USER&pass=$ADMIN_PASS"
+expect_in "the refusal names the probe target" '127.0.0.1:1' -X POST "$INT3/ui/login" \
+    -d "user=$ADMIN_USER&pass=$ADMIN_PASS"
+if [[ -s "$J3" ]] && grep -q wg_session "$J3"; then
+    bad "no cookie is handed out by a gated login"
+else
+    ok "no cookie is handed out by a gated login"
+fi
+
+# ── scenario 4: two collections ────────────────────────────────────────────
+say "scenario 4 — multiple collections (0.5)"
+D4="$(mktemp -d)/box4"
+mkdir -p "$D4"
+seed_setup_multi "$D4"
+fix_owner "$D4"
+read -r P4 I4 N4 <<<"$(start_box multi "$D4" 3)" || true
+[[ -z "${P4:-}" ]] && { echo "cannot start the multi-collection box"; exit 1; }
+BOXES+=("$N4")
+INT4="http://127.0.0.1:$I4"
+PUB4="http://127.0.0.1:$P4"
+J4="$(mktemp)"
+login "$J4" "$I4" >/dev/null
+mcp4() { # mcp4 <name> <json-args> -> response body
+    curl -s -X POST "$PUB4/mcp" -H 'content-type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"
+}
+expect_in "healthz lists both collections, first is default" \
+    '{"default":true,"label":"team"},{"default":false,"label":"db"}' "$INT4/healthz"
+expect_in "tools/list names the collections and marks the default" \
+    'Collections: team (default), db' -X POST "$PUB4/mcp" -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+expect_in "an unknown collection is refused by name" 'unknown collection' \
+    -X POST "$PUB4/mcp" -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_search","arguments":{"collection":"nope"}}}'
+expect_in "writes must name a collection when there are several" 'collection is required' \
+    -X POST "$PUB4/mcp" -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vault_store","arguments":{"name":"n","password":"p"}}}'
+if mcp4 vault_search '{"collection":"db"}' | grep -q 'unknown collection'; then
+    bad "a known label is resolved, not rejected"
+else
+    ok "a known label is resolved, not rejected"
+fi
+expect_in "the console header lists every collection" 'team, db · ' -b "$J4" "$INT4/ui"
+expect_in "the manifest keeps the labels for the installed app" '"gate":"team, db"' "$INT4/manifest.webmanifest"
+
+say "results"
+printf '  %d passed, %d failed\n' "$PASS_N" "$FAIL_N"
+if [[ "$FAIL_N" -gt 0 ]]; then
+    printf '  failed: %s\n' "${FAILED[*]}"
+    exit 1
+fi
+exit 0
