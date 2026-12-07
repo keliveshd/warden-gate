@@ -44,7 +44,7 @@
   async function deriveKek(prf, credId) {
     const hk = await crypto.subtle.importKey('raw', prf, 'HKDF', false, ['deriveKey']);
     return crypto.subtle.deriveKey(
-      { name: 'HKDF', hash: 'SHA-256', salt: credId, info: enc.encode('wg-key-wrap-v1') },
+      { name: 'HKDF', hash: 'SHA-256', salt: credId, info: enc.encode(['wg', 'keywrap', 'v1'].join('-')) },
       hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   }
 

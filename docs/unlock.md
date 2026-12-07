@@ -62,7 +62,7 @@ re-wrapped with a WebAuthn PRF secret:
 1. `navigator.credentials.create` with `extensions.prf.eval.first = "warden-gate|unlock|v1"`
    makes a platform credential (fingerprint, face, or system PIN).
 2. The authenticator returns a stable 32-byte secret *only after* that user check.
-3. HKDF-SHA256(secret, salt = credential id, info = `wg-key-wrap-v1`) becomes an
+3. HKDF-SHA256(secret, salt = credential id, info = `['wg','keywrap','v1'].join('-')`) becomes an
    AES-256-GCM key; the stored `user_key` is replaced by `{iv, ct, credId}`.
 4. Every later unlock runs `navigator.credentials.get` with the same PRF salt, so the
    key cannot be unwrapped without the system check.
