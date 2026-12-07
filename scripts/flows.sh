@@ -284,6 +284,8 @@ expect "a tampered cookie is rejected" 401 "$INT2/ui" -H 'Cookie: wg_session=dea
 expect "reset page renders" 200 "$INT2/ui/reset" -b "$J2"
 expect "unlock page renders for a signed-in browser" 200 "$INT2/ui/unlock" -b "$J2"
 expect_in "unlock page explains the one-shot challenge" '一次性挑战' "$INT2/ui/unlock" -b "$J2"
+expect "unlock.js is served (the page is useless without it)" 200 "$INT2/ui/unlock.js"
+expect_in "unlock.js carries the PRF wrapping" 'wrapWithBiometric' "$INT2/ui/unlock.js"
 expect "unlock page sends anonymous browsers to login" 303 "$INT2/ui/unlock" -H 'Accept: text/html'
 expect "pwa registration rejects a bogus key" 400 -X POST "$INT2/ui/devices/register-pwa" \
     -b "$J2" -H 'content-type: application/json' -d '{"public_key":"AAAA"}'

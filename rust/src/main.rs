@@ -2148,6 +2148,7 @@ const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
 const THEME_JS_SRC: &str = include_str!("../static/theme.js");
 const SETUP_JS: &str = include_str!("../static/setup.js");
+const UNLOCK_JS: &str = include_str!("../static/unlock.js");
 
 async fn ui_app_css() -> Response {
     (
@@ -2167,6 +2168,17 @@ async fn ui_app_js() -> Response {
             ("cache-control", "public, max-age=300"),
         ],
         APP_JS,
+    )
+        .into_response()
+}
+
+async fn ui_unlock_js() -> Response {
+    (
+        [
+            ("content-type", "text/javascript"),
+            ("cache-control", "no-store"),
+        ],
+        UNLOCK_JS,
     )
         .into_response()
 }
@@ -2494,6 +2506,7 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
         .route("/ui/app.css", get(ui_app_css))
         .route("/ui/app.js", get(ui_app_js))
         .route("/ui/setup.js", get(ui_setup_js))
+        .route("/ui/unlock.js", get(ui_unlock_js))
         .route("/ui/theme.js", get(ui_theme_js))
         .route("/ui/kit", get(kit_page))
         .route("/ui/devices", get(devices_page))
