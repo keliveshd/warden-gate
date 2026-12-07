@@ -446,6 +446,26 @@ fi
 expect_in "the console header lists every collection" 'team, db · ' -b "$J4" "$INT4/ui"
 expect_in "the manifest keeps the labels for the installed app" '"gate":"team, db"' "$INT4/manifest.webmanifest"
 
+# ── scenario 5: key mode hands the stored key back ─────────────────────────
+say "scenario 5 — key mode exposes the stored key to the console session"
+D5="$(mktemp -d)/box5"
+mkdir -p "$D5"
+seed_setup "$D5" ''
+KEY88="$(printf 'k%.0s' $(seq 88))"
+sed -i "s/\"bw_email\":\"\"/\"bw_email\":\"flow@example.com\"/; \
+        s/\"user_key_b64\":\"\"/\"user_key_b64\":\"$KEY88\"/; \
+        s/\"auth_mode\":\"manual\"/\"auth_mode\":\"key\"/" "$D5/setup.json"
+fix_owner "$D5"
+read -r P5 I5 N5 <<<"$(start_box keymode "$D5" 4)" || true
+[[ -z "${P5:-}" ]] && { echo "cannot start the key-mode box"; exit 1; }
+BOXES+=("$N5")
+INT5="http://127.0.0.1:$I5"
+J5="$(mktemp)"
+login "$J5" "$I5" >/dev/null
+expect "key mode counts as configured" 200 "$INT5/ui" -b "$J5"
+expect_in "the unlock page offers the key it kept" '取已保存的密钥' "$INT5/ui/unlock" -b "$J5"
+expect_in "the read-back returns the exact stored key" "$KEY88" "$INT5/ui/unlock/key" -b "$J5"
+
 say "results"
 printf '  %d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 if [[ "$FAIL_N" -gt 0 ]]; then
