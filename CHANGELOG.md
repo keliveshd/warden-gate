@@ -3,6 +3,13 @@
 ## [0.5.0] — 2026-12-06
 
 ### Added
+- **PWA-held vault key** (`GATE_AUTH_MODE=pwa`): the 64-byte user key lives in the
+  browser (IndexedDB, non-extractable signing key), and `/ui/unlock` hands it over
+  through a one-shot challenge — ECDSA-P256 signature over `unlock|device|nonce|ts`,
+  key wrapped with ECDH → HKDF-SHA256 → AES-256-GCM to a per-process key pair. The
+  process keeps it `GATE_UNLOCK_MINUTES` (15) and `/ui/lock` clears it. Recovery is
+  the setup wizard on the LAN with the master password. See `docs/unlock.md`;
+  `scripts/unlock-e2e.mjs` plays the browser end to end.
 - **Multiple collections per organization** (`COLLECTIONS="<uuid>:<label>,…"`).
   First entry is the default for read-only tools; MCP tools take an optional
   `collection` argument (label or id) and the tool descriptions name the

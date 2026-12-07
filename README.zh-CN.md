@@ -97,6 +97,12 @@ PUBLIC_BASE=https://gate.example.com    # 推送载荷与链接里用的地址
 | --- | --- | --- |
 | `account` | Vaultwarden 账号 + 主密码 | 主密码，写在 `setup.json`（0600） |
 | `key` | 只有派生出的 `user_key` | 密钥，不存密码 |
+| `pwa` | 浏览器里保存的 88 字符 `user_key`（只粘一次） | 磁盘上什么都不存；密钥在浏览器里，按需借给进程 `GATE_UNLOCK_MINUTES` 分钟 |
+
+最后一行就是「服务器上没有密钥」的模式：密钥在 IndexedDB 里，每次解锁都签一个一次性挑战，
+再用进程临时公钥加密回传（ECDH → HKDF → AES-GCM）。锁定、重启或超时即清零。清过浏览器数据后
+的唯一恢复路径是连内网重走 `/setup`、用主口令重新派生。详见 [`docs/unlock.md`](docs/unlock.md)。
+
 | `manual` | 什么都不交，需要时在 `/ui/authorize` 临时借 | 什么都不留，重启即忘 |
 
 开着两步验证的账号没法无人值守登录：用它的**个人 API 密钥**（`client_id` + `secret`），

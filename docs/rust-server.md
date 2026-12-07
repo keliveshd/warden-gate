@@ -60,7 +60,8 @@ Everything is read from the environment; `.env` is loaded by Compose, not by the
 | `BW_PASSWORD` | – | master password for key derivation; not needed in `key`/`manual` auth modes |
 | `BW_CLIENTID` / `BW_CLIENTSECRET` | – | personal API key (`user.<uuid>` + secret); required for `key`, and for any 2FA account |
 | `BW_TWO_FACTOR` / `BW_TWO_FACTOR_PROVIDER` | – / `0` | one-shot code for a manual test login; runtime logins must be code-free |
-| `GATE_AUTH_MODE` | `account` | how the vault is reached: `account` (password), `key` (stored `user_key`), `manual` (lend credentials at `/ui/authorize`) |
+| `GATE_AUTH_MODE` | `account` | how the vault is reached: `account` (password), `key` (stored `user_key`), `manual` (lend credentials at `/ui/authorize`), `pwa` (key held in the browser, lent on unlock) |
+| `GATE_UNLOCK_MINUTES` | `15` | `pwa` only: how long a handed-over key stays in memory |
 | `GATE_USER_KEY` | – | base64 `user_key` for `key` mode (`setup.json` overrides it) |
 | `ORG_ID` | – | the organization whose collections the gate reads (required) |
 | `COLLECTION_ID` / `COLLECTION_LABEL` | – / `AgentSecrets` | single-collection shorthand, still accepted |

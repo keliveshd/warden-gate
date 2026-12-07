@@ -106,6 +106,13 @@ reach the vault:
 | `account` | a Vaultwarden account + master password | the password, in `setup.json` (0600) |
 | `key` | only the derived `user_key` | the key, no password |
 | `manual` | nothing — lend credentials at `/ui/authorize` | nothing; a restart forgets it |
+| `pwa` | the 88-char `user_key`, once, in the browser | nothing on disk; the key lives in the browser and is lent to the process for `GATE_UNLOCK_MINUTES` |
+
+The last row is the "no secret on the server" mode: the browser keeps the key in
+IndexedDB, and each unlock signs a one-shot challenge and hands the key over
+encrypted to a per-process public key (ECDH → HKDF → AES-GCM). Locking, restarting
+or the timer clears it. Recovery after clearing site data is the setup wizard plus
+the master password, on the LAN. See [`docs/unlock.md`](docs/unlock.md).
 
 An account with 2FA turned on cannot log in unattended: use its **personal API key**
 (`client_id` + `secret`), which the wizard accepts next to the password. The wizard

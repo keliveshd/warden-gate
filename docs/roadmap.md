@@ -25,6 +25,15 @@ Still open: per-collection policy (which collection accepts `vault_store`, which
 needs a second approver) — that was always 0.6, and it is now the *only*
 collection-shaped item left.
 
+### 1b. PWA-held vault key — ✅ shipped in 0.5.0
+
+`auth_mode="pwa"`: the key lives in the browser (IndexedDB, non-extractable signing
+key) and is lent to the process for `GATE_UNLOCK_MINUTES` through a one-shot
+challenge (ECDSA P-256 signature; ECDH → HKDF → AES-GCM wrap to a per-process key).
+`/ui/lock` clears it; recovery is `/setup` on the LAN with the master password.
+Remaining: **B3**, wrapping the stored key with WebAuthn (biometric gate), which
+needs a Safari/Chrome device survey before it can be the default.
+
 ### 2. Backup and restore of gate state — `M`
 
 Everything worth keeping is a file in `/data`: `setup.json` (secrets),
