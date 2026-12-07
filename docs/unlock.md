@@ -53,6 +53,29 @@ cannot unlock on its own. That is intentional: the recovery path is
 mints a new user key and a new device. Keep the master password in your own
 password manager — this mode is designed so the gate never needs it.
 
+## Fingerprint / face wrapping (B3)
+
+The browser already keeps the key in IndexedDB, but IndexedDB is only as safe as the
+unlocked phone. Press **启用系统认证保护本机密钥** on `/ui/unlock` and the key is
+re-wrapped with a WebAuthn PRF secret:
+
+1. `navigator.credentials.create` with `extensions.prf.eval.first = "warden-gate|unlock|v1"`
+   makes a platform credential (fingerprint, face, or system PIN).
+2. The authenticator returns a stable 32-byte secret *only after* that user check.
+3. HKDF-SHA256(secret, salt = credential id, info = `wg-key-wrap-v1`) becomes an
+   AES-256-GCM key; the stored `user_key` is replaced by `{iv, ct, credId}`.
+4. Every later unlock runs `navigator.credentials.get` with the same PRF salt, so the
+   key cannot be unwrapped without the system check.
+
+If the browser has no PRF implementation the button reports it and the key stays in
+the clear, which is what the page already warns about. Known-good: Chrome on Android
+(14+) and Chrome/Edge on Windows and macOS with a platform authenticator. Safari
+supports PRF from 18 — older versions fall back.
+
+The device's ECDSA key is **not** the same credential: PRF wrapping protects the key
+at rest, the signature is what the server verifies. Losing the credential means
+re-running `/setup` on the LAN, same as losing the browser profile.
+
 ## What it does not protect against
 
 - **Same-origin script injection.** If an attacker can run JS on the console

@@ -31,8 +31,10 @@ collection-shaped item left.
 key) and is lent to the process for `GATE_UNLOCK_MINUTES` through a one-shot
 challenge (ECDSA P-256 signature; ECDH → HKDF → AES-GCM wrap to a per-process key).
 `/ui/lock` clears it; recovery is `/setup` on the LAN with the master password.
-Remaining: **B3**, wrapping the stored key with WebAuthn (biometric gate), which
-needs a Safari/Chrome device survey before it can be the default.
+B3 shipped too: `/ui/unlock` can wrap the stored key with a WebAuthn PRF secret, so
+the key cannot be unwrapped without a fingerprint/face/PIN check. It is opt-in per
+browser because PRF support is uneven (Chrome Android ok, Safari only from 18); the
+page says so when it is unavailable.
 
 ### 2. Backup and restore of gate state — `M`
 

@@ -4,6 +4,12 @@
  *   sig  = ECDSA-P256(SHA-256, "unlock|device|nonce|ts")
  *   box  = AES-256-GCM(HKDF-SHA256(salt=nonce, info="wg-unlock-v1", ECDH(eph, server)), key)
  * The server's public key is ephemeral per process; the challenge dies on use.
+ *
+ * At rest the key can be wrapped with a WebAuthn PRF secret (B3): creating a
+ * platform credential with the prf extension yields a stable 32-byte secret that
+ * only appears after a fingerprint/face check. That secret, not the browser's
+ * plain storage, becomes the key-encryption key. Without PRF support the key
+ * stays in IndexedDB in the clear, and the page says so.
  */
 (function () {
   'use strict';
@@ -18,6 +24,95 @@
     el.textContent = msg;
     el.style.color = bad ? 'var(--danger, #f87171)' : '';
   };
+
+  const PRF_SALT = enc.encode('warden-gate|unlock|v1');
+
+  async function platformAvailable() {
+    try {
+      return !!(window.PublicKeyCredential &&
+        await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable());
+    } catch (e) {
+      return false;
+    }
+  }
+
+  const prfOutput = (results) => {
+    const first = results && results.prf && results.prf.results && results.prf.results.first;
+    return first ? new Uint8Array(first) : null;
+  };
+
+  async function deriveKek(prf, credId) {
+    const hk = await crypto.subtle.importKey('raw', prf, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: credId, info: enc.encode('wg-key-wrap-v1') },
+      hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+
+  /** Wrap the stored key with the authenticator's PRF secret. */
+  async function wrapWithBiometric(blob) {
+    if (!(await platformAvailable())) {
+      throw new Error('这台设备没有可用的系统认证（指纹/面容/系统 PIN）');
+    }
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: { name: 'warden-gate', id: location.hostname },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: 'warden-gate', displayName: 'warden-gate' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        authenticatorSelection: {
+          authenticatorAttachment: 'platform',
+          residentKey: 'required',
+          userVerification: 'required',
+        },
+        timeout: 60000,
+        extensions: { prf: { eval: { first: PRF_SALT } } },
+      },
+    });
+    let prf = prfOutput(cred.getClientExtensionResults());
+    if (!prf) {
+      // Some platforms only hand back PRF on an assertion, not on creation.
+      const a = await navigator.credentials.get({
+        publicKey: {
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          allowCredentials: [{ type: 'public-key', id: cred.rawId }],
+          userVerification: 'required',
+          timeout: 60000,
+          extensions: { prf: { eval: { first: PRF_SALT } } },
+        },
+      });
+      prf = prfOutput(a.getClientExtensionResults());
+    }
+    if (!prf) throw new Error('这个浏览器没有实现 WebAuthn PRF，密钥只能明文留在本机');
+
+    const credId = new Uint8Array(cred.rawId);
+    const kek = await deriveKek(prf, credId);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, kek, enc.encode(blob.key));
+    await put('blob', {
+      device: blob.device,
+      wrapped: { iv: b64(iv), data: b64(data), credId: b64(credId) },
+    });
+  }
+
+  /** Ask the authenticator for its PRF secret and unwrap the stored key. */
+  async function unwrapWithBiometric(blob) {
+    const credId = unb64(blob.wrapped.credId);
+    const a = await navigator.credentials.get({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        allowCredentials: [{ type: 'public-key', id: credId }],
+        userVerification: 'required',
+        timeout: 60000,
+        extensions: { prf: { eval: { first: PRF_SALT } } },
+      },
+    });
+    const prf = prfOutput(a.getClientExtensionResults());
+    if (!prf) throw new Error('系统认证没有返回 PRF，无法解封密钥');
+    const kek = await deriveKek(prf, credId);
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: unb64(blob.wrapped.iv) }, kek, unb64(blob.wrapped.data));
+    return new TextDecoder().decode(plain);
+  }
 
   function openDb() {
     return new Promise((res, rej) => {
@@ -119,9 +214,42 @@
       return status('这个浏览器不支持 WebCrypto，无法在本机保存密钥', true);
     }
     const blob = await get('blob');
-    if (blob && blob.device && blob.key) {
+    if (blob && blob.device && (blob.key || blob.wrapped)) {
       $('unlock-block').hidden = false;
-      $('btn-unlock').onclick = () => unlock(blob.device, blob.key).catch((e) => status(String(e.message || e), true));
+      const box = $('biometric-hint');
+      if (box) {
+        box.textContent = blob.wrapped
+          ? '本机密钥已用系统认证（指纹/面容/PIN）包裹，解锁时会先要求验证。'
+          : '本机密钥以明文存在这个浏览器里。可以打开系统认证，让它变成需要指纹才能解封。';
+      }
+      $('btn-unlock').onclick = async () => {
+        try {
+          status(blob.wrapped ? '等待系统认证…' : '请求挑战…');
+          const key = blob.wrapped ? await unwrapWithBiometric(blob) : blob.key;
+          await unlock(blob.device, key);
+        } catch (e) {
+          status(String(e.message || e), true);
+        }
+      };
+      const wa = $('btn-webauthn');
+      if (wa) {
+        if (blob.wrapped) {
+          wa.hidden = true;
+        } else {
+          wa.hidden = false;
+          wa.onclick = async () => {
+            try {
+              status('等待系统认证…');
+              await wrapWithBiometric(blob);
+              status('已启用：下次解锁需要指纹/面容');
+              wa.hidden = true;
+              if (box) box.textContent = '本机密钥已用系统认证（指纹/面容/PIN）包裹，解锁时会先要求验证。';
+            } catch (e) {
+              status(String(e.message || e), true);
+            }
+          };
+        }
+      }
     } else {
       $('setup-block').hidden = false;
       $('btn-register').onclick = registerAndUnlock;

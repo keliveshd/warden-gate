@@ -34,6 +34,8 @@
   <div id="unlock-block" hidden>
     <p class="hint">已登记 <b id="dev-count">{{ pwa_devices }}</b> 台解锁设备，本机已持有密钥。</p>
     <button class="btn block" id="btn-unlock" type="button">解锁</button>
+    <button class="btn ghost block" id="btn-webauthn" type="button" hidden>启用系统认证保护本机密钥</button>
+    <p class="hint" id="biometric-hint"></p>
   </div>
   <p class="hint" id="ustat" aria-live="polite"></p>
   <p class="hint">换机或清过浏览器数据？在能连内网的机器上重走一次 <a href="/setup">/setup</a>，用主口令重新派生 —— 这是唯一的恢复路径。</p>
