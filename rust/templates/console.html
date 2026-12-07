@@ -4,12 +4,13 @@
 {% block body %}
 <div class="top">
   <div><h1>审批台</h1><div class="meta">{{ label }} · {{ devices }} 台设备在线</div></div>
-  <nav class="tabs"><a href="/ui/devices">设备</a><a href="/ui/reset">设置</a><a href="/ui/logout">退出</a>
+  <nav class="tabs"><a href="/ui/unlock">解锁</a><a href="/ui/devices">设备</a><a href="/ui/reset">设置</a><a href="/ui/logout">退出</a>
   <button class="icon-btn" id="theme" type="button" aria-label="切换深浅色">◐</button></nav>
 </div>
 {% if !toast.is_empty() %}<div class="toast" role="status" id="toast">{{ toast }}</div>{% endif %}
 {% if !vault_ready %}
-<div class="notice warn"><b>保险库还没有授权。</b> 这一版按「每次单独临时授权」运行 —— <a href="/ui/authorize">现在临时授权一次</a>，凭据只在内存里用，不落盘、重启失效。</div>
+<div class="notice warn"><b>保险库还没有授权。</b>
+{% if mode == "pwa" %} 这个模式下密钥在浏览器里 —— <a href="/ui/unlock">去解锁一次</a>，密钥只在内存里留 15 分钟，锁定或重启即清零。{% else %} 这一版按「每次单独临时授权」运行 —— <a href="/ui/authorize">现在临时授权一次</a>，凭据只在内存里用，不落盘、重启失效。{% endif %}</div>
 {% endif %}
 <section><div class="sec-head"><h2>待审批</h2><span class="badge brand">{{ n }}</span></div>
 {% for c in cards %}

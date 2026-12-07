@@ -34,6 +34,18 @@ impl Action {
 }
 
 #[derive(Template)]
+#[template(path = "unlock.html")]
+pub struct UnlockPage {
+    pub unlocked: bool,
+    pub remaining: u64,
+    pub ttl_minutes: u64,
+    pub pwa_devices: usize,
+    pub mode: String,
+    pub err: String,
+    pub show_err: bool,
+}
+
+#[derive(Template)]
 #[template(path = "login.html")]
 pub struct LoginPage<'a> {
     pub next: &'a str,
@@ -99,6 +111,7 @@ pub struct HistRow {
 #[derive(Template)]
 #[template(path = "console.html")]
 pub struct ConsolePage {
+    pub mode: String,
     pub label: String,
     pub devices: usize,
     pub toast: String,
@@ -303,6 +316,7 @@ mod drift_tests {
                 access_note: "内网免 token",
             }),
             render(&ConsolePage {
+                mode: "pwa".into(),
                 label: "team".into(),
                 devices: 1,
                 toast: "已批准".into(),
@@ -343,6 +357,15 @@ mod drift_tests {
                     topic: "wg-x-12345678".into(),
                     ntfy_url: "ntfy://ntfy.sh".into(),
                 }],
+            }),
+            render(&UnlockPage {
+                unlocked: true,
+                remaining: 900,
+                ttl_minutes: 15,
+                pwa_devices: 1,
+                mode: "pwa".into(),
+                err: String::new(),
+                show_err: false,
             }),
             render(&NoticePage {
                 title: "t".into(),

@@ -9,6 +9,7 @@ mod ntfy;
 mod oauth;
 mod push;
 mod store;
+mod unlock;
 mod templates;
 
 use std::net::SocketAddr;
@@ -124,6 +125,8 @@ pub struct Config {
     pub user_key: String,
     /// "account" (口令落盘), "key" (只存 user key), "manual" (每次临时授权).
     pub auth_mode: String,
+    /// How long an unlocked vault key stays in memory (minutes).
+    pub unlock_minutes: u64,
     pub once_ttl: u64,
     pub request_ttl: u64,
     pub port: u16,
@@ -286,6 +289,7 @@ impl Config {
         // manual mode never logs in on its own: it is authorized from the
         // console, so it needs neither an email nor a secret to be "set up".
         let vault_ok = self.auth_mode == "manual"
+            || self.auth_mode == "pwa"
             || (!self.email.trim().is_empty()
                 && (!self.password.trim().is_empty() || !self.user_key.trim().is_empty()));
         !vault_ok
@@ -375,6 +379,7 @@ impl Config {
             client_secret: env("BW_CLIENTSECRET", ""),
             user_key: env("GATE_USER_KEY", ""),
             auth_mode: env("GATE_AUTH_MODE", ""),
+            unlock_minutes: env("GATE_UNLOCK_MINUTES", "15").trim().parse().unwrap_or(15),
             org_id: env("ORG_ID", ""),
             collections: parse_collections(
                 &env("COLLECTIONS", ""),
@@ -449,6 +454,8 @@ pub struct AppState {
     pub devices: std::sync::Arc<devices::Devices>,
     /// One-time token for `/setup`; printed at boot, empty once configured.
     pub setup_token: String,
+    /// Key handed over by the PWA, held in memory only (see `unlock`).
+    pub unlock: unlock::Unlocker,
     /// Console account claimed from `/ui/init` (or reset to empty by
     /// `/ui/reset`). `None` means "whatever the configuration says".
     pub admin: Mutex<Option<(String, String)>>,
@@ -537,6 +544,7 @@ impl AppState {
         let pusher = push::Pusher::open(&cfg.push_path, vapid, cfg.push_ttl);
         let ntfy_channel = cfg.ntfy.clone();
         let devices = std::sync::Arc::new(devices::Devices::open(&cfg.devices_path));
+        let unlocker = unlock::Unlocker::new(cfg.unlock_minutes);
         Self {
             cfg,
             client: Mutex::new(client),
@@ -547,6 +555,7 @@ impl AppState {
             oauth,
             auth_error,
             setup_token,
+            unlock: unlocker,
             admin: Mutex::new(None),
             caps: Mutex::new(Vec::new()),
             user_id: Mutex::new(String::new()),
@@ -1014,6 +1023,169 @@ async fn healthz_public(State(st): State<std::sync::Arc<AppState>>) -> Json<Valu
     healthz_json(&st, false)
 }
 
+// ---------------------------------------------------------------- PWA unlock
+//
+// The browser holds the vault key; this process holds it only for a while after
+// a signed, encrypted hand-over. See `rust/src/unlock.rs` for the protocol.
+
+#[derive(Deserialize)]
+struct PwaRegBody {
+    name: Option<String>,
+    owner: Option<String>,
+    public_key: String,
+}
+
+#[derive(Deserialize)]
+struct UnlockBody {
+    device: String,
+    nonce: String,
+    ts: u64,
+    sig: String,
+    eph: String,
+    iv: String,
+    #[serde(rename = "box")]
+    boxed: String,
+}
+
+fn api_error(code: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        code,
+        [("content-type", "application/json; charset=utf-8")],
+        json!({ "error": msg.into() }).to_string(),
+    )
+        .into_response()
+}
+
+fn see_other(location: &str) -> Response {
+    ([( "location", location.to_string())], StatusCode::SEE_OTHER).into_response()
+}
+
+async fn register_pwa(State(st): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+    if !console_ok(&st, &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "先登录控制台，再登记这台设备");
+    }
+    let b: PwaRegBody = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("请求格式不对：{e}")),
+    };
+    let raw = match base64::engine::general_purpose::STANDARD.decode(b.public_key.trim()) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("公钥不是合法 base64：{e}")),
+    };
+    // An uncompressed P-256 point is 65 bytes and starts with 0x04.
+    if raw.len() != 65 || raw[0] != 0x04 {
+        return api_error(StatusCode::BAD_REQUEST, "公钥必须是未压缩的 P-256 点（65 字节，0x04 开头）");
+    }
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .chars()
+        .take(120)
+        .collect::<String>();
+    let name = b.name.unwrap_or_else(|| "PWA 设备".to_string());
+    let owner = b.owner.unwrap_or(ua);
+    let dev = st.devices.add_pwa(&name, &owner, b.public_key.trim());
+    eprintln!("unlock: registered pwa device {} ({})", dev.id, dev.name);
+    Json(json!({ "id": dev.id, "name": dev.name })).into_response()
+}
+
+async fn unlock_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui/unlock");
+    }
+    let (unlocked, remaining) = st.unlock.state();
+    let pwa = st
+        .devices
+        .all()
+        .iter()
+        .filter(|d| d.is_pwa() && !d.revoked)
+        .count();
+    let page = templates::UnlockPage {
+        unlocked,
+        remaining,
+        ttl_minutes: st.unlock.ttl_minutes(),
+        pwa_devices: pwa,
+        mode: st.cfg.auth_mode.clone(),
+        err: String::new(),
+        show_err: false,
+    };
+    Html(templates::render(&page)).into_response()
+}
+
+async fn unlock_challenge(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !console_ok(&st, &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "先登录控制台");
+    }
+    let id = q.get("device").cloned().unwrap_or_default();
+    let dev = match st.devices.get(&id) {
+        Some(d) if d.is_pwa() && !d.revoked && !d.public_key.is_empty() => d,
+        _ => return api_error(StatusCode::NOT_FOUND, "这台设备没有解锁权限（先在 /ui/unlock 登记）"),
+    };
+    let (nonce, server_key) = st.unlock.challenge(&dev.id);
+    Json(json!({ "device": dev.id, "nonce": nonce, "server_key": server_key, "ttl": 60 })).into_response()
+}
+
+async fn unlock_submit(State(st): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+    if !console_ok(&st, &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "先登录控制台");
+    }
+    let b: UnlockBody = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("请求格式不对：{e}")),
+    };
+    let dev = match st.devices.get(&b.device) {
+        Some(d) if d.is_pwa() && !d.revoked => d,
+        _ => return api_error(StatusCode::NOT_FOUND, "这台设备没有解锁权限"),
+    };
+    if let Err(e) = st.unlock.open(
+        &dev.id,
+        &b.nonce,
+        b.ts,
+        &b.sig,
+        &b.eph,
+        &b.iv,
+        &b.boxed,
+        &dev.public_key,
+    ) {
+        eprintln!("unlock: refused for {}: {e}", dev.id);
+        return api_error(StatusCode::BAD_REQUEST, e);
+    }
+    // The key is enough to decrypt; the token still has to be minted upstream.
+    let note = match st.unlock.key_b64() {
+        None => "密钥已收到".to_string(),
+        Some(key) => {
+            let st2 = Arc::clone(&st);
+            match tokio::task::spawn_blocking(move || {
+                let mut c = st2.client.lock().expect("client lock");
+                c.login_with_key(&key)
+            })
+            .await
+            {
+                Ok(Ok(())) => "已解锁，保险库可用".to_string(),
+                Ok(Err(e)) => format!("密钥已收到，但换 token 失败：{e}"),
+                Err(e) => format!("密钥已收到，但登录线程失败：{e}"),
+            }
+        }
+    };
+    eprintln!("unlock: {} unlocked device {}", note, dev.id);
+    see_other(&format!("/ui?m={}", console::pct(&note)))
+}
+
+async fn lock_submit(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui");
+    }
+    st.unlock.lock();
+    st.client.lock().expect("client lock").lock();
+    eprintln!("unlock: locked by operator");
+    see_other("/ui?m=%E5%B7%B2%E9%94%81%E5%AE%9A")
+}
+
 fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
     let setup_needed = st.cfg.needs_setup();
     let session = {
@@ -1063,6 +1235,11 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
         "ntfy": { "enabled": st.ntfy.enabled(), "topic": st.ntfy.topic },
         "passwordless": {
             "supported": st.caps.lock().map(|c| c.clone()).unwrap_or_default(),
+        },
+        "vault": {
+            "mode": st.cfg.auth_mode,
+            "unlocked": st.unlock.state().0,
+            "remaining_secs": st.unlock.state().1,
         },
         "devices": {
             "active": st.devices.active().len(),
@@ -1522,6 +1699,7 @@ async fn ui(
         _ => String::new(),
     };
     let page = templates::render(&templates::ConsolePage {
+        mode: st.cfg.auth_mode.clone(),
         label: st.cfg.coll_labels(),
         devices: st.devices.active().len(),
         toast,
@@ -2322,6 +2500,10 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
         .route("/ui/devices/add", post(device_add))
         .route("/ui/devices/revoke", post(device_revoke))
         .route("/ui/devices/test", post(device_test))
+        .route("/ui/devices/register-pwa", post(register_pwa))
+        .route("/ui/unlock", get(unlock_page).post(unlock_submit))
+        .route("/ui/unlock/challenge", get(unlock_challenge))
+        .route("/ui/lock", post(lock_submit))
         .route("/ui/devices/restore", post(device_restore))
         .route("/ui/devices/rotate", post(device_rotate))
         .route("/ui/qr", get(device_qr));
@@ -2384,6 +2566,12 @@ async fn main() {
         let mut c = st.client.lock().expect("client lock");
         let logged = if st.cfg.auth_mode == "manual" {
             eprintln!("manual authorization mode — open /ui/authorize to lend credentials for this run");
+            Ok(())
+        } else if st.cfg.auth_mode == "pwa" {
+            eprintln!(
+                "pwa unlock mode — open /ui/unlock to hand over the vault key from a browser ({} min)",
+                st.cfg.unlock_minutes
+            );
             Ok(())
         } else if st.cfg.user_key.trim().is_empty() {
             c.login()
@@ -2664,6 +2852,7 @@ mod setup_state_tests {
             client_secret: String::new(),
             user_key: String::new(),
             auth_mode: "manual".into(),
+            unlock_minutes: 15,
             once_ttl: 300,
             request_ttl: 900,
             port: 3200,

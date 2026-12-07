@@ -481,6 +481,12 @@ impl Client {
     /// Refresh organisation keys and the collection list.
 
     /// Whether a live session exists (used by the console banner).
+    /// Forget the minted token and decrypted keys (the `/ui/lock` button).
+    /// The caller is responsible for dropping any separately held vault key.
+    pub fn lock(&mut self) {
+        self.session = None;
+    }
+
     pub fn has_session(&self) -> bool {
         self.session.is_some()
     }

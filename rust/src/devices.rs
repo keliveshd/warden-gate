@@ -25,10 +25,15 @@ pub struct Device {
     /// ntfy devices: the topic name. Web Push devices: the push endpoint.
     /// The two are told apart by `kind`, never by shape.
     pub topic: String,
-    /// `ntfy` (bound via QR/topic) or `push` (a browser PWA subscription,
-    /// which is APNs-backed on iOS 16.4+).
+    /// `ntfy` (bound via QR/topic), `push` (a browser PWA subscription,
+    /// which is APNs-backed on iOS 16.4+), or `pwa` (a browser holding a
+    /// vault key for `/ui/unlock`).
     #[serde(default)]
     pub kind: String,
+    /// `pwa` rows only: base64 of the uncompressed SEC1 P-256 public key the
+    /// browser generated. It signs unlock challenges; it is not a secret.
+    #[serde(default)]
+    pub public_key: String,
     /// Rendered machine name ("iPhone", "Android", ...) for display only.
     #[serde(default)]
     pub platform: String,
@@ -53,6 +58,11 @@ impl Device {
     /// Empty `kind` is a legacy ntfy row: those always carry a `wg-…` topic.
     pub fn is_push(&self) -> bool {
         self.kind == "push"
+    }
+
+    /// A browser that can hand over the vault key from `/ui/unlock`.
+    pub fn is_pwa(&self) -> bool {
+        self.kind == "pwa"
     }
 
     /// Short machine label ("iPhone", "Android", ...) for the console.
@@ -100,7 +110,7 @@ pub fn slug(s: &str) -> String {
     }
 }
 
-fn rand_hex(n: usize) -> String {
+pub(crate) fn rand_hex(n: usize) -> String {
     let mut out = String::with_capacity(n);
     for _ in 0..n {
         out.push_str(&format!("{:02x}", rand::random::<u8>()));
@@ -239,6 +249,30 @@ impl Devices {
     }
 
     /// Bind a new device: `wg-<name>-<8 hex>`.
+    /// Register a browser as an unlock device. The public key is the only
+    /// credential stored here: the private half never leaves the browser and
+    /// cannot be exported from it.
+    pub fn add_pwa(&self, name: &str, owner: &str, public_key: &str) -> Device {
+        let id = rand_hex(5);
+        let dev = Device {
+            topic: format!("pwa:{}", id),
+            id,
+            name: name.trim().to_string(),
+            owner: owner.trim().to_string(),
+            kind: "pwa".to_string(),
+            public_key: public_key.trim().to_string(),
+            platform: "PWA".to_string(),
+            created_at: now(),
+            ..Default::default()
+        };
+        {
+            let mut rows = self.rows.lock().expect("devices lock");
+            rows.push(dev.clone());
+        }
+        self.append(&dev);
+        dev
+    }
+
     pub fn add(&self, name: &str, owner: &str, prefix: &str) -> Device {
         let id = rand_hex(4);
         let dev = Device {

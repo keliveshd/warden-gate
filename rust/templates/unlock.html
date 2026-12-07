@@ -1,0 +1,44 @@
+{% extends "layout.html" %}
+{% block title %}warden-gate · 解锁保险库{% endblock %}
+{% block main_class %}app{% endblock %}
+{% block body %}
+<div class="top">
+  <div><h1>解锁保险库</h1><div class="meta">密钥只在这台浏览器里，gate 只在你点解锁后短暂持有</div></div>
+  <nav class="tabs"><a href="/ui">审批台</a><a href="/ui/devices">设备</a><a href="/ui/logout">退出</a>
+  <button class="icon-btn" id="theme" type="button" aria-label="切换深浅色">◐</button></nav>
+</div>
+{% if show_err %}<div class="notice err">{{ err }}</div>{% endif %}
+{% if mode == "pwa" %}<div class="notice"><b>当前是 PWA 解锁模式。</b> 密钥不落盘：gate 重启、锁定、或超过 {{ ttl_minutes }} 分钟都会重新变回未授权。</div>{% endif %}
+
+<section>
+<div class="sec-head"><h2>当前状态</h2>
+{% if unlocked %}<span class="badge ok">已解锁 · 剩 <span id="remain">{{ remaining }}</span> 秒</span>
+{% else %}<span class="badge">未解锁</span>{% endif %}
+</div>
+
+{% if unlocked %}
+<div class="card">
+  <p>保险库密钥在 gate 内存里，<b>{{ ttl_minutes }} 分钟</b>后自动清零；进程重启也会清零。</p>
+  <p class="hint">要提前收回，点下面这个按钮 —— 之后 MCP 调用会重新变成「未授权」。</p>
+  <form method="post" action="/ui/lock"><button class="btn danger block" type="submit">立即锁定</button></form>
+</div>
+{% else %}
+<div class="card">
+  <p>这个模式下 gate 不保存主口令，也不保存密钥文件。密钥存在这台浏览器的 IndexedDB 里，解锁时用<b>一次性挑战 + 加密回传</b>交给 gate。</p>
+  <div id="setup-block" hidden>
+    <label for="key">粘贴 88 字符的 user key</label>
+    <textarea id="key" rows="2" autocomplete="off" spellcheck="false" placeholder="从 /setup 的 key 模式拿到的那串"></textarea>
+    <p class="hint">只在这台设备上保存一次。之后打开这个页面点解锁即可。</p>
+    <button class="btn block" id="btn-register" type="button">在这台设备上登记并解锁</button>
+  </div>
+  <div id="unlock-block" hidden>
+    <p class="hint">已登记 <b id="dev-count">{{ pwa_devices }}</b> 台解锁设备，本机已持有密钥。</p>
+    <button class="btn block" id="btn-unlock" type="button">解锁</button>
+  </div>
+  <p class="hint" id="ustat" aria-live="polite"></p>
+  <p class="hint">换机或清过浏览器数据？在能连内网的机器上重走一次 <a href="/setup">/setup</a>，用主口令重新派生 —— 这是唯一的恢复路径。</p>
+</div>
+{% endif %}
+</section>
+{% endblock %}
+{% block scripts %}<script src="/ui/unlock.js" defer></script>{% endblock %}
