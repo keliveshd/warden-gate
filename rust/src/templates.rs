@@ -41,6 +41,9 @@ pub struct UnlockPage {
     pub ttl_minutes: u64,
     pub pwa_devices: usize,
     pub mode: String,
+    /// key mode leaves the user key in `setup.json`; the page may then offer to
+    /// read it back instead of asking the operator to retype it.
+    pub has_server_key: bool,
     pub err: String,
     pub show_err: bool,
 }
@@ -364,6 +367,17 @@ mod drift_tests {
                 ttl_minutes: 15,
                 pwa_devices: 1,
                 mode: "pwa".into(),
+                has_server_key: true,
+                err: String::new(),
+                show_err: false,
+            }),
+            render(&UnlockPage {
+                unlocked: false,
+                remaining: 0,
+                ttl_minutes: 15,
+                pwa_devices: 0,
+                mode: "key".into(),
+                has_server_key: true,
                 err: String::new(),
                 show_err: false,
             }),

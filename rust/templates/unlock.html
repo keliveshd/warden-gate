@@ -25,11 +25,13 @@
 {% else %}
 <div class="card">
   <p>这个模式下 gate 不保存主口令，也不保存密钥文件。密钥存在这台浏览器的 IndexedDB 里，解锁时用<b>一次性挑战 + 加密回传</b>交给 gate。</p>
-  <div id="setup-block" hidden>
-    <label for="key">粘贴 88 字符的 user key</label>
-    <textarea id="key" rows="2" autocomplete="off" spellcheck="false" placeholder="从 /setup 的 key 模式拿到的那串"></textarea>
+  <div id="setup-block">
+    <label for="key">user key（88 字符）</label>
+    <textarea id="key" rows="2" autocomplete="off" spellcheck="false" placeholder="粘贴 key，或点下面的按钮直接从 gate 取"></textarea>
     <p class="hint">只在这台设备上保存一次。之后打开这个页面点解锁即可。</p>
-    <button class="btn block" id="btn-register" type="button">在这台设备上登记并解锁</button>
+    {% if has_server_key %}<button class="btn ghost block" id="btn-fill" type="button">从这台 gate 取已保存的密钥，一步登记</button>
+    <p class="hint">key 模式初始化时 gate 把密钥写进了本机 setup.json 的 user_key_b64，这里直接读回来用，不用手抄。</p>
+    {% endif %}<button class="btn block" id="btn-register" type="button">在这台设备上登记并解锁</button>
   </div>
   <div id="unlock-block" hidden>
     <p class="hint">已登记 <b id="dev-count">{{ pwa_devices }}</b> 台解锁设备，本机已持有密钥。</p>
@@ -38,7 +40,7 @@
     <p class="hint" id="biometric-hint"></p>
   </div>
   <p class="hint" id="ustat" aria-live="polite"></p>
-  <p class="hint">换机或清过浏览器数据？在能连内网的机器上重走一次 <a href="/setup">/setup</a>，用主口令重新派生 —— 这是唯一的恢复路径。</p>
+  <p class="hint">密钥在哪：key 模式存在 gate 的 setup.json（页面上的按钮可直接取回来）；pwa 模式下只在当初登记它的浏览器里，gate 上没有任何副本。换机或清过浏览器数据只能重走 <a href="/setup">/setup</a> 用主口令重新派生。</p>
 </div>
 {% endif %}
 </section>

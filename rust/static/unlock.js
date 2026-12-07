@@ -215,6 +215,7 @@
     }
     const blob = await get('blob');
     if (blob && blob.device && (blob.key || blob.wrapped)) {
+      $('setup-block').hidden = true;
       $('unlock-block').hidden = false;
       const box = $('biometric-hint');
       if (box) {
@@ -253,6 +254,22 @@
     } else {
       $('setup-block').hidden = false;
       $('btn-register').onclick = registerAndUnlock;
+      const fill = $('btn-fill');
+      if (fill) {
+        fill.onclick = async () => {
+          try {
+            status('读取 gate 上保存的密钥…');
+            const r = await fetch('/ui/unlock/key', { cache: 'no-store' });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(j.error || ('读取失败 ' + r.status));
+            if (!j.key) throw new Error('gate 上没有保存密钥（pwa 模式不落盘），只能手输');
+            $('key').value = j.key;
+            await registerAndUnlock();
+          } catch (e) {
+            status(String(e.message || e), true);
+          }
+        };
+      }
     }
     const remain = $('remain');
     if (remain) {

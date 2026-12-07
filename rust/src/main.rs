@@ -1107,10 +1107,27 @@ async fn unlock_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Res
         ttl_minutes: st.unlock.ttl_minutes(),
         pwa_devices: pwa,
         mode: st.cfg.auth_mode.clone(),
+        has_server_key: !st.cfg.user_key.trim().is_empty(),
         err: String::new(),
         show_err: false,
     };
     Html(templates::render(&page)).into_response()
+}
+
+/// key mode keeps the vault user key in `setup.json`. Once the wizard is gone,
+/// "copy it from /setup" is a dead end: the console session that renders the
+/// unlock page may read it back. pwa mode stores nothing, so the key is empty
+/// there and the page keeps asking for a paste.
+async fn unlock_key(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !console_ok(&st, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "先登录控制台" }))).into_response();
+    }
+    let mut res = Json(json!({ "key": st.cfg.user_key })).into_response();
+    res.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res
 }
 
 async fn unlock_challenge(
@@ -1631,6 +1648,21 @@ fn term_icon(term: &str) -> &'static str {
     }
 }
 
+/// `GET /` used to answer 404: the console lives at `/ui` and nothing pointed
+/// there, so a bare host name looked broken. Same guard chain, one redirect.
+async fn root(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if console::needs_console(&st) {
+        return console::redirect_to("/ui/init");
+    }
+    if st.cfg.needs_setup() {
+        return console::redirect_to("/setup");
+    }
+    if !console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui");
+    }
+    console::redirect_to("/ui")
+}
+
 async fn ui(
     State(st): State<std::sync::Arc<AppState>>,
     headers: HeaderMap,
@@ -2030,9 +2062,38 @@ const PUSH_JS: &str = r#"// /ui push panel. iOS only allows Web Push from an ins
     body: JSON.stringify(body || {}),
   });
 
+  const steps = (items) => {
+    const old = box.querySelector('ol');
+    if (old) old.remove();
+    const ol = document.createElement('ol');
+    ol.innerHTML = items.map((t) => '<li>' + t + '</li>').join('');
+    box.appendChild(ol);
+  };
+
+  // A self-signed certificate that was clicked through is not a secure
+  // context: no service worker, no PushManager. Say so before the browser
+  // merely looks "old".
+  if (!window.isSecureContext) {
+    set('需要 HTTPS 且证书受信任', 'off');
+    say('推送依赖安全上下文：自签证书要先在浏览器里信任（地址栏证书 → 继续访问），或者换成可信证书后重开本页。');
+    return;
+  }
+
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    if (isIOS && !standalone) {
+      set('iOS 需先安装为应用', 'off');
+      steps(['用 Safari 打开本页', '点底部「分享」→「添加到主屏幕」',
+        '从主屏幕图标重新打开本页', '回到这里点「开启推送」']);
+      say('iOS 的 Web Push 只在「从主屏幕启动」的 PWA 里可用：浏览器标签页里永远订阅不上。');
+      return;
+    }
+    if (isIOS) {
+      set('系统版本不支持 Web Push', 'off');
+      say('iOS 16.4 起才支持推送；升级系统后从主屏幕图标重新打开本页。');
+      return;
+    }
     set('此浏览器不支持 Web Push', 'off');
-    say('iOS 需要 16.4 及以上版本，并先从主屏幕图标启动。');
+    say('用 Chrome / Edge / Firefox（桌面或 Android）打开本页。推送只是可选提醒：没有它审批按钮照常可用。');
     return;
   }
 
@@ -2110,12 +2171,8 @@ const PUSH_JS: &str = r#"// /ui push panel. iOS only allows Web Push from an ins
     }
     if (isIOS && !standalone) {
       set('iOS 需先安装为应用', 'off');
-      const old = box.querySelector('ol');
-      if (old) old.remove();
-      const ol = document.createElement('ol');
-      ol.innerHTML = '<li>用 Safari 打开本页</li><li>点底部「分享」→「添加到主屏幕」</li>'
-        + '<li>从主屏幕图标重新打开</li><li>点下面的「开启推送」</li>';
-      box.appendChild(ol);
+      steps(['用 Safari 打开本页', '点底部「分享」→「添加到主屏幕」',
+        '从主屏幕图标重新打开本页', '回到这里点「开启推送」']);
       say('iOS 的 Web Push 走 APNs，只有从主屏幕启动的 PWA 才能订阅。');
       return;
     }
@@ -2484,6 +2541,7 @@ fn public_router(st: Arc<AppState>) -> Router {
 /// to the public router, because axum panics on an overlapping method route.
 fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
     let mut r = Router::new()
+        .route("/", get(root))
         .route("/ui", get(ui))
         .route("/ui/login", get(console::login_page).post(console::login_submit))
         .route("/ui/init", get(console::init_page).post(console::init_submit))
@@ -2516,6 +2574,7 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
         .route("/ui/devices/register-pwa", post(register_pwa))
         .route("/ui/unlock", get(unlock_page).post(unlock_submit))
         .route("/ui/unlock/challenge", get(unlock_challenge))
+        .route("/ui/unlock/key", get(unlock_key))
         .route("/ui/lock", post(lock_submit))
         .route("/ui/devices/restore", post(device_restore))
         .route("/ui/devices/rotate", post(device_rotate))

@@ -42,7 +42,10 @@ to a per-process key pair**:
    `/setup` in `key` mode prints it after the API key check, or copy it from
    an existing `setup.json`.
 3. Open `/ui/unlock`, paste the key, click **在这台设备上登记并解锁**. The key
-   stays in IndexedDB; the private signing half is non-extractable.
+   stays in IndexedDB; the private signing half is non-extractable. In `key` mode
+   the gate still has the key in its own `setup.json`, so the page offers
+   **从这台 gate 取已保存的密钥，一步登记** — one tap fills it and registers. In
+   `pwa` mode that button is absent because the server keeps no copy.
 4. Approve agents as usual. The console shows `vault.unlocked` in `/healthz`.
 
 ## Recovery

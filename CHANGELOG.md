@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- `GET /` answered 404 even though the console lives at `/ui`: a bare host name
+  looked broken. It now runs the same guard chain (`/ui/init` → `/setup` →
+  login) and lands the browser on the console.
+- `/ui` push panel said "此浏览器不支持 Web Push" and stopped there. It now says
+  what to do: iOS → Safari 分享 → 添加到主屏幕 → 从图标启动; Android/desktop →
+  use Chrome/Edge/Firefox, installed PWA for iOS 16.4+ only.
+- The unlock page's key box was hidden until JavaScript decided it was needed, so
+  a script that failed to load left a page with no way in. The box is now visible
+  by default and is hidden once a local key exists.
+- `key` mode left the user key in `setup.json` with no way to retrieve it after
+  the wizard was gone. `/ui/unlock/key` (console session required, `no-store`)
+  hands it back and the page offers 一键「从这台 gate 取已保存的密钥」.
+
 ## [0.5.0] — 2026-12-06
 
 ### Added

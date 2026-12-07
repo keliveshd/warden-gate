@@ -287,6 +287,15 @@ expect_in "unlock page explains the one-shot challenge" '一次性挑战' "$INT2
 expect "unlock.js is served (the page is useless without it)" 200 "$INT2/ui/unlock.js"
 expect_in "unlock.js carries the PRF wrapping" 'wrapWithBiometric' "$INT2/ui/unlock.js"
 expect "unlock page sends anonymous browsers to login" 303 "$INT2/ui/unlock" -H 'Accept: text/html'
+# `/` is the first URL a human types; it must land on the console, not 404.
+ROOTLOC="$(curl -s -o /dev/null -D - -H 'Accept: text/html' "$INT2/" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')"
+if [[ "$ROOTLOC" == "/ui/login?next=/ui" ]]; then
+    ok "/ redirects a browser to the console login"
+else
+    bad "/ redirects a browser to the console login" "got '${ROOTLOC:-none}'"
+fi
+expect "the key read-back endpoint refuses anonymous callers" 401 "$INT2/ui/unlock/key"
+expect_in "manual mode reports no stored key instead of inventing one" '"key":""' "$INT2/ui/unlock/key" -b "$J2"
 expect "pwa registration rejects a bogus key" 400 -X POST "$INT2/ui/devices/register-pwa" \
     -b "$J2" -H 'content-type: application/json' -d '{"public_key":"AAAA"}'
 expect "unlock refuses an unknown device" 404 -X POST "$INT2/ui/unlock" -b "$J2" \
