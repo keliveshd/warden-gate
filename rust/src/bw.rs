@@ -92,6 +92,10 @@ pub struct Creds {
 pub struct Session {
     pub token: String,
     pub user_key: SymKey,
+    /// The upstream token was minted from the account's API key, so it can be
+    /// re-minted without the master password. Runtime state, never written to
+    /// `setup.json`.
+    pub key_only: bool,
     pub private_key: Option<RsaPrivateKey>,
     pub kdf: u32,
     pub iterations: u32,
@@ -389,6 +393,7 @@ impl Client {
             token,
             user_key,
             private_key,
+            key_only: false,
             kdf,
             iterations,
             expires_at: Instant::now() + Duration::from_secs(expires_in.saturating_sub(60)),
@@ -430,13 +435,28 @@ impl Client {
         Ok((kdf, iters, memory, parallelism))
     }
 
+    /// This session was minted from the API key, so it must be re-minted the
+    /// same way after it expires — falling back to `login()` would look for a
+    /// master password this mode never stored.
+    pub fn token_is_key_minted(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.key_only)
+    }
+
     fn ensure_session(&mut self) -> Result<&Session> {
         let stale = match &self.session {
             None => true,
             Some(s) => Instant::now() >= s.expires_at,
         };
         if stale {
-            self.login()?;
+            match self.session.as_ref().map(|s| s.user_key.clone()) {
+                Some(key) if self.token_is_key_minted() => {
+                    let b64 = B64.encode([key.enc.as_slice(), key.mac.as_slice()].concat());
+                    self.login_with_key(&b64)?;
+                }
+                _ => {
+                    self.login()?;
+                }
+            }
         }
         Ok(self.session.as_ref().expect("session just set"))
     }
@@ -554,6 +574,7 @@ impl Client {
             token,
             user_key,
             private_key,
+            key_only: true,
             kdf: 0,
             iterations: 0,
             expires_at: Instant::now() + Duration::from_secs(3600),
@@ -992,6 +1013,7 @@ mod key_only_tests {
             token: "t".to_string(),
             user_key: SymKey::from_bytes(&raw).unwrap(),
             private_key: None,
+            key_only: true,
             kdf: 0,
             iterations: 0,
             expires_at: Instant::now(),

@@ -37,6 +37,9 @@
     <p class="hint">已登记 <b id="dev-count">{{ pwa_devices }}</b> 台解锁设备，本机已持有密钥。</p>
     <button class="btn block" id="btn-unlock" type="button">解锁</button>
     <button class="btn ghost block" id="btn-webauthn" type="button" hidden>启用系统认证保护本机密钥</button>
+    {% if mode == "pwa" %}<button class="btn ghost block" id="btn-lend" type="button">交给 gate 自动解锁（10 分钟有效）</button>
+    <p class="hint">gate 不保存密钥，只是收下 {{ ttl_minutes }} 分钟能用的副本。到期、gate 重启或点「立即锁定」都会清掉，之后要再点一次这个按钮；期间可以把 index.js 的门卫模式设成 strict，没人点按钮就进不来。</p>
+    {% endif %}
     <p class="hint" id="biometric-hint"></p>
   </div>
   <p class="hint" id="ustat" aria-live="polite"></p>

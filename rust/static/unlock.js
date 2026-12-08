@@ -232,6 +232,25 @@
           status(String(e.message || e), true);
         }
       };
+      const lend = $('btn-lend');
+      if (lend) {
+        lend.onclick = async () => {
+          try {
+            const key = blob.wrapped ? await unwrapWithBiometric(blob) : blob.key;
+            status('交给 gate…');
+            const r = await fetch('/ui/unlock/lend', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ key }),
+            });
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(j.error || ('交钥匙失败 ' + r.status));
+            status('gate 已收下，MCP 现在可用；' + (j.ttl || 120) + ' 秒内 gate 会自行换 token 并续到 TTL。');
+          } catch (e) {
+            status(String(e.message || e), true);
+          }
+        };
+      }
       const wa = $('btn-webauthn');
       if (wa) {
         if (blob.wrapped) {

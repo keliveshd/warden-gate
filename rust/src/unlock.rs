@@ -35,11 +35,19 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(60);
 /// Clock skew allowance for the timestamp inside the signed payload.
 const SKEW: u64 = 120;
 
+/// How long an auto-unlocked key lingers: long enough for the hand-over call
+/// to pick it up, short enough that a forgotten tab does not leave the vault
+/// open for the whole TTL.
+const AUTO_UNLOCK_TTL: Duration = Duration::from_secs(120);
+
 pub struct Unlocker {
     ttl: Duration,
     server: SecretKey,
     challenges: Mutex<HashMap<String, (Instant, String)>>,
     key: Mutex<Option<(SymKey, Instant)>>,
+    /// Set by the "hand the key once" button on `/ui/unlock`; cleared when the
+    /// vault picks it up (`take_auto`) or after [`AUTO_UNLOCK_TTL`].
+    auto: Mutex<Option<(SymKey, Instant)>>,
 }
 
 impl Unlocker {
@@ -49,6 +57,7 @@ impl Unlocker {
             server: SecretKey::random(&mut rand::thread_rng()),
             challenges: Mutex::new(HashMap::new()),
             key: Mutex::new(None),
+            auto: Mutex::new(None),
         }
     }
 
@@ -161,6 +170,38 @@ impl Unlocker {
         let mut raw = key.enc.clone();
         raw.extend_from_slice(&key.mac);
         Some(B64.encode(raw))
+    }
+
+    /// Keep the vault key long enough for the client to adopt it. Deliberately
+    /// not the TTL: this is a hand-over, not a session.
+    pub fn lend(&self, key: SymKey) {
+        let exp = Instant::now() + AUTO_UNLOCK_TTL;
+        *self.key.lock().expect("unlock lock") = Some((key.clone(), exp));
+        *self.auto.lock().expect("auto lock") = Some((key, exp));
+    }
+
+    /// One-shot read used by the vault client when it auto-refreshes.
+    pub fn take_auto(&self) -> Option<SymKey> {
+        let mut slot = self.auto.lock().expect("auto lock");
+        match slot.as_ref() {
+            Some((_, exp)) if *exp <= Instant::now() => {
+                *slot = None;
+                None
+            }
+            Some((key, _)) => Some(key.clone()),
+            None => None,
+        }
+    }
+
+    /// Key that is already in memory for this process, with no browser round
+    /// trip: this is what lets pwa mode work until the in-memory key expires.
+    pub fn key(&self) -> Option<SymKey> {
+        let slot = self.key.lock().expect("unlock lock");
+        let (key, exp) = slot.as_ref()?;
+        if *exp <= Instant::now() {
+            return None;
+        }
+        Some(key.clone())
     }
 
     pub fn ttl_minutes(&self) -> u64 {

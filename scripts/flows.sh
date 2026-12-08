@@ -466,6 +466,49 @@ expect "key mode counts as configured" 200 "$INT5/ui" -b "$J5"
 expect_in "the unlock page offers the key it kept" '取已保存的密钥' "$INT5/ui/unlock" -b "$J5"
 expect_in "the read-back returns the exact stored key" "$KEY88" "$INT5/ui/unlock/key" -b "$J5"
 
+# ── scenario 6: pwa hand-over guard rails ──────────────────────────
+say "scenario 6 — the pwa hand-over only takes a same-origin JSON post"
+# A fresh jar on purpose: the guard rails below are about an unauthenticated
+# caller, and a reused jar makes the last two assertions meaningless.
+J6="$(mktemp)"
+# The seed marks console_reset: claim the console like a real installer
+# (POST /ui/init) before logging in, or login answers 303 to /ui/init and
+# the suite sees "login required" for the rest of the scenario.
+curl -s -m 5 -c "$J6" -o /dev/null \
+    -d "user=$ADMIN_USER&pass=$ADMIN_PASS&pass2=$ADMIN_PASS" "http://127.0.0.1:$I2/ui/init"
+L6="$(login "$J6" "$I2")"
+note "scenario 6 claim+login code: $L6, jar lines: $(grep -c wg_session "$J6" || true)"
+K64="$(printf 'A%.0s' $(seq 88))"
+expect "lend refuses a cross-site post" 403 -X POST "$INT2/ui/unlock/lend" \
+    -H 'content-type: application/json' -H 'sec-fetch-site: cross-site' -d "{\"key\":\"$K64\"}"
+expect "lend refuses a form-encoded body" 415 -X POST "$INT2/ui/unlock/lend" \
+    -H 'content-type: application/x-www-form-urlencoded' -d "key=$K64"
+expect "lend refuses a short key" 400 -X POST "$INT2/ui/unlock/lend" \
+    -H 'content-type: application/json' -d '{"key":"AAAA"}'
+expect "lend refuses a non-base64 key" 400 -X POST "$INT2/ui/unlock/lend" \
+    -H 'content-type: application/json' -d '{"key":"not base64 at all!"}'
+expect_in "a same-origin 88-char key is accepted as a one-shot hand-over" '"ttl":120' \
+    -X POST "$INT2/ui/unlock/lend" -H 'content-type: application/json' \
+    -H 'sec-fetch-site: same-origin' -d "{\"key\":\"$K64\"}"
+expect_in "the hand-over endpoint reports the 120 s window" '"ttl":120' -X POST "$INT2/ui/unlock/lend" \
+    -H 'content-type: application/json' -d "{\"key\":\"$K64\"}"
+# A hand-over is a real unlock: the page flips to the locked-in state and the
+# countdown runs, so the registration form is gone on purpose.
+# curl only sends a cookie jar with an explicit Accept header; without it the
+# console answers the API-style 401 "login required" instead of the page.
+KI2="http://127.0.0.1:$I2"
+# -c: without an explicit jar curl will not write a jar it only reads, and the
+# session cookie would never be sent (the console then answers 401).
+after="$(curl -s -c "$J6" -b "$J6" -H 'accept: text/html' "$KI2/ui/unlock")"
+case "$after" in
+    *'已解锁 · 剩'*) ok "a hand-over leaves the console unlocked with a countdown";;
+    *) bad "a hand-over leaves the console unlocked with a countdown" "$(printf '%s' "$after" | head -c 120)";;
+esac
+case "$after" in
+    *'立即锁定'*) ok "the unlocked page still lets the owner pull the key back";;
+    *) bad "the unlocked page still lets the owner pull the key back" "the unlock card is missing";;
+esac
+
 say "results"
 printf '  %d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 if [[ "$FAIL_N" -gt 0 ]]; then

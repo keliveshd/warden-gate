@@ -1122,12 +1122,7 @@ async fn unlock_key(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Resp
     if !console_ok(&st, &headers) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "先登录控制台" }))).into_response();
     }
-    let mut res = Json(json!({ "key": st.cfg.user_key })).into_response();
-    res.headers_mut().insert(
-        "cache-control",
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    res
+    no_store(Json(json!({ "key": st.cfg.user_key })).into_response())
 }
 
 async fn unlock_challenge(
@@ -1145,6 +1140,59 @@ async fn unlock_challenge(
     };
     let (nonce, server_key) = st.unlock.challenge(&dev.id);
     Json(json!({ "device": dev.id, "nonce": nonce, "server_key": server_key, "ttl": 60 })).into_response()
+}
+
+/// `/ui/unlock` in `pwa` mode: the page worker cannot log in to the console
+/// (it serves an anonymous HTML shell on purpose), but it may hand the key over
+/// once per click. The endpoint is same-origin only and refuses cross-site
+/// posts, because a foreign page must not be able to open the vault.
+#[derive(Deserialize)]
+struct LendBody {
+    #[serde(default)]
+    key: String,
+}
+
+async fn unlock_lend(State(st): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+    let ct = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !ct.starts_with("application/json") {
+        return api_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "必须是 application/json");
+    }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == "cross-site")
+    {
+        return api_error(StatusCode::FORBIDDEN, "拒绝跨站请求");
+    }
+    let b: LendBody = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("请求格式不对：{e}")),
+    };
+    let raw = match B64URL
+        .decode(b.key.trim())
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(b.key.trim()))
+    {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("key 不是合法 base64：{e}")),
+    };
+    let key = match crypto::SymKey::from_bytes(&raw) {
+        Ok(k) => k,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("key 长度不对：{e}")),
+    };
+    st.unlock.lend(key);
+    eprintln!("unlock: key lent by a pwa page (one-shot, {}s)", 120);
+    no_store(Json(json!({ "status": "lent", "ttl": 120 })).into_response())
+}
+
+fn no_store(mut res: Response) -> Response {
+    res.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res
 }
 
 async fn unlock_submit(State(st): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
@@ -2575,6 +2623,7 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
         .route("/ui/unlock", get(unlock_page).post(unlock_submit))
         .route("/ui/unlock/challenge", get(unlock_challenge))
         .route("/ui/unlock/key", get(unlock_key))
+        .route("/ui/unlock/lend", post(unlock_lend))
         .route("/ui/lock", post(lock_submit))
         .route("/ui/devices/restore", post(device_restore))
         .route("/ui/devices/rotate", post(device_rotate))
@@ -2648,7 +2697,14 @@ async fn main() {
         } else if st.cfg.user_key.trim().is_empty() {
             c.login()
         } else {
-            c.login_with_key(&st.cfg.user_key)
+            // Either a `key`-mode install (key on disk) or a previous pwa
+            // hand-over in this process (key lent by the browser).
+            let key = if st.cfg.user_key.trim().is_empty() {
+                st.unlock.key_b64().unwrap_or_default()
+            } else {
+                st.cfg.user_key.clone()
+            };
+            c.login_with_key(&key)
         };
         match logged {
             Ok(()) => {
