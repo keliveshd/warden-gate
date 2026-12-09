@@ -469,6 +469,8 @@ login "$J5" "$I5" >/dev/null
 expect "key mode counts as configured" 200 "$INT5/ui" -b "$J5"
 expect_in "the unlock page offers the key it kept" '取已保存的密钥' "$INT5/ui/unlock" -b "$J5"
 expect_in "the read-back returns the exact stored key" "$KEY88" "$INT5/ui/unlock/key" -b "$J5"
+expect_in "the unlock page honours the wizard's enroll hop" '一步登记' "$INT5/ui/unlock?enroll=1" -b "$J5"
+expect_in "setup.js sends key mode to the enroll hop" 'enroll%3D1' "$INT5/ui/setup.js"
 
 # ── scenario 6: pwa hand-over guard rails ──────────────────────────
 say "scenario 6 — the pwa hand-over only takes a same-origin JSON post"

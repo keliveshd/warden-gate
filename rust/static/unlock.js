@@ -288,6 +288,9 @@
             status(String(e.message || e), true);
           }
         };
+        // The wizard lands here with ?enroll=1 in key mode: register this
+        // browser right away instead of waiting for a second click.
+        if (/[?&]enroll=1/.test(location.search)) fill.click();
       }
     }
     const remain = $('remain');

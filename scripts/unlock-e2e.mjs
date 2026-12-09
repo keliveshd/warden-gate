@@ -46,6 +46,30 @@ if (!reg.ok) fail(`register: ${reg.status} ${await reg.text()}`);
 const dev = await reg.json();
 console.log('registered', dev.id);
 
+// The wizard hop: key mode leaves the key in setup.json, and the console
+// session can read it back to enrol this browser without a manual paste.
+const rb = await call('/ui/unlock/key', { cache: 'no-store' });
+if (!rb.ok) fail(`read-back: ${rb.status} ${await rb.text()}`);
+const { key: storedKey } = await rb.json();
+if (!storedKey) fail('read-back handed back an empty key');
+if (USER_KEY && storedKey !== USER_KEY) fail(`read-back key mismatch: ${storedKey.slice(0, 8)}…`);
+console.log('read-back ok, key len', storedKey.length);
+// The browser hands over whatever the read-back gave it, so encrypt that — a
+// fixture key of the wrong length would fail in SymKey::from_bytes (64 bytes
+// decoded) before the interesting parts ever run.
+const handedKey = storedKey;
+
+const hop = await call('/ui/login?next=' + encodeURIComponent('/ui/unlock?enroll=1'));
+if (hop.status !== 303) fail(`login hop: ${hop.status}`);
+const hopTo = hop.headers.get('location') || '';
+if (hopTo !== '/ui/unlock?enroll=1') fail(`login hop landed on ${hopTo}`);
+const page = await call(hopTo);
+const html = await page.text();
+if (page.status !== 200 || !html.includes('id="btn-fill"')) fail('enroll page does not offer the read-back button');
+const js = await (await call('/ui/unlock.js')).text();
+if (!js.includes('enroll=1')) fail('unlock.js never auto-clicks the read-back on ?enroll=1');
+console.log('wizard enrol hop ok');
+
 const ch = await call('/ui/unlock/challenge?device=' + encodeURIComponent(dev.id));
 if (!ch.ok) fail(`challenge: ${ch.status} ${await ch.text()}`);
 const { nonce, server_key } = await ch.json();
@@ -58,7 +82,7 @@ const aes = await crypto.subtle.deriveKey(
   { name: 'HKDF', hash: 'SHA-256', salt: enc.encode(nonce), info: enc.encode('wg-unlock-v1') },
   hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
 const iv = crypto.getRandomValues(new Uint8Array(12));
-const box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(nonce) }, aes, enc.encode(USER_KEY));
+const box = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(nonce) }, aes, enc.encode(handedKey));
 
 const ts = Math.floor(Date.now() / 1000);
 const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, kp.privateKey, enc.encode(`unlock|${dev.id}|${nonce}|${ts}`));

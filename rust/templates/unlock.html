@@ -30,7 +30,7 @@
     <textarea id="key" rows="2" autocomplete="off" spellcheck="false" placeholder="粘贴 key，或点下面的按钮直接从 gate 取"></textarea>
     <p class="hint">只在这台设备上保存一次。之后打开这个页面点解锁即可。</p>
     {% if has_server_key %}<button class="btn ghost block" id="btn-fill" type="button">从这台 gate 取已保存的密钥，一步登记</button>
-    <p class="hint">key 模式初始化时 gate 把密钥写进了本机 setup.json 的 user_key_b64，这里直接读回来用，不用手抄。</p>
+    <p class="hint">key 模式初始化时 gate 把密钥写进了本机 setup.json 的 user_key_b64，这里直接读回来登记到当前浏览器，不用手抄。向导保存完会自动跳到这里并替你点这一步。</p>
     {% endif %}<button class="btn block" id="btn-register" type="button">在这台设备上登记并解锁</button>
   </div>
   <div id="unlock-block" hidden>

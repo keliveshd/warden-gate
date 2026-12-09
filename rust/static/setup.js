@@ -298,7 +298,12 @@
           const r = await fetch('/healthz', { cache: 'no-store' });
           if (r.ok) {
             clearInterval(timer);
-            location.href = '/ui/login';
+            // key mode keeps the derived key in setup.json; send the operator
+            // straight to the unlock page that reads it back into this browser,
+            // so nobody has to copy 88 characters by hand.
+            location.href = authMode() === 'key'
+              ? '/ui/login?next=%2Fui%2Funlock%3Fenroll%3D1'
+              : '/ui/login';
             return;
           }
         } catch (e) { /* restarting */ }
