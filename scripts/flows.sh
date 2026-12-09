@@ -208,6 +208,10 @@ expect "login page is likewise routed to the first-run form" 303 "$INT1/ui/login
 expect "wizard is reachable from the LAN without a token" 200 "$INT1/setup"
 expect_in "the wizard asks for collections as a checklist" 'id="colls"' "$INT1/setup"
 expect_in "the wizard relabels its fields as the mode changes" 'id="email-label"' "$INT1/setup"
+# The three modes explain the same box differently: a regression here shows up
+# as "账号邮箱（gate 专用账号…）" leaking into key or manual mode.
+expect_in "setup.js carries a label per scheme" '账号邮箱（用于派生密钥，不再登录）' "$INT1/ui/setup.js"
+expect_in "and the manual one says it is only a record" '账号邮箱（记录用，临时授权会预填）' "$INT1/ui/setup.js"
 expect_in "the wizard walks five steps" 'data-step="5"' "$INT1/setup"
 expect_in "and shows a labelled progress bar" 'class="stepchip"' "$INT1/setup"
 expect_in "the wizard explains each mode in place" '每次同步前到审批台点「临时授权」' "$INT1/setup"

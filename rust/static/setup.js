@@ -183,7 +183,7 @@
     const pw = $('#password');
     const pl = $('#pass-label');
 
-    // 1. 口令：account/key 要填；manual 不需要，清空并隐藏。
+    // 1. Password: account and key both need one (different reasons); manual hides it.
     if (passField) passField.hidden = m === 'manual';
     if (m === 'manual' && pw) pw.value = '';
     if (pl && pw) {
@@ -208,7 +208,16 @@
 
     const emailLabel = $('#email-label');
     if (emailLabel) {
-      emailLabel.textContent = m === 'manual' ? '账号邮箱（记录用，临时授权会预填）' : '账号邮箱（gate 专用账号，不是你的个人账号）';
+      // Each scheme fills the email field for a different reason: manual only
+      // remembers it for the pre-filled grant form, key derives once and never
+      // logs in again, account keeps signing in.
+      if (m === 'manual') {
+        emailLabel.textContent = '账号邮箱（记录用，临时授权会预填）';
+      } else if (m === 'key') {
+        emailLabel.textContent = '账号邮箱（用于派生密钥，不再登录）';
+      } else {
+        emailLabel.textContent = '账号邮箱（gate 专用账号，不是你的个人账号）';
+      }
     }
 
     const hint = $('#mode-hint');
