@@ -3,6 +3,16 @@
 ## [Unreleased]
 
 ### Added
+- **Deny-list of item names.** `GATE_DENY_FILE` (default `/data/deny.txt`) holds
+  one case-insensitive glob per line — `#` comments, `"…"` to keep a literal
+  `#`, `*` and `?` the only metacharacters. A name is refused when the whole name
+  matches, so `prod-db-root` does not catch `prod-db-root-backup`; write
+  `prod-db-root*` for the family. The refusal happens in `vault_get` and
+  `vault_request` **before** a request row exists or a human is paged, names the
+  rule but never the reason, and the list in force is shown on `/ui` — including
+  a read failure, because a policy that silently failed to load is worse than
+  none. A missing file is a policy of nothing and says so. Not applied to
+  `vault_store`.
 - **Backup and restore of gate state.** `/ui` → 备份与恢复: **下载备份** returns
   one `warden-gate-backup/1` JSON file (devices, ledger, push subscriptions and
   the non-secret half of the config), **恢复** takes that file back behind a

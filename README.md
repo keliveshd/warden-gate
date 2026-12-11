@@ -114,6 +114,23 @@ encrypted to a per-process public key (ECDH → HKDF → AES-GCM). Locking, rest
 or the timer clears it. Recovery after clearing site data is the setup wizard plus
 the master password, on the LAN. See [`docs/unlock.md`](docs/unlock.md).
 
+### Names the agent may never ask for
+
+`/data/deny.txt` (or `GATE_DENY_FILE`) is read at boot: one case-insensitive glob
+per line, matched against the **whole** item name, `*` and `?` the only
+metacharacters. A hit is refused inside `vault_get` and `vault_request` *before* a
+request row exists, so the approval page never sees it and nothing lands in the
+ledger. `prod-db-root` does not catch `prod-db-root-backup` — write `prod-db-root*`
+for the family. The rules in force are listed on `/ui`, including a file that
+failed to read, because a policy that silently loaded nothing is worse than none.
+
+```text
+# /data/deny.txt — one pattern per line, `#` is a comment
+prod-db-root
+"#hashtag-item"      # quotes keep a literal `#`
+infra-*
+```
+
 An account with 2FA turned on cannot log in unattended: use its **personal API key**
 (`client_id` + `secret`), which the wizard accepts next to the password. The wizard
 proves the login before writing anything, then restarts the process itself — if it

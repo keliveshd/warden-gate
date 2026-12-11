@@ -1,6 +1,7 @@
 //! warden-gate: single-binary MCP gate for Vaultwarden.
 
 mod audit;
+mod deny;
 mod backup;
 mod bw;
 mod console;
@@ -160,6 +161,9 @@ pub struct Config {
     pub devices_path: String,
     /// Topic prefix for bound devices: `wg-<name>-<8 hex>`.
     pub device_prefix: String,
+    /// Names the agent may never even ask for. Read once at startup, so the
+    /// console can show exactly what is in force.
+    pub deny: deny::Deny,
     /// Public base of the ntfy server, used for the app deep link and QR.
     pub ntfy_public: String,
     /// ntfy channel; empty `NTFY_TOPIC` disables it.
@@ -450,6 +454,7 @@ impl Config {
             push_path: env("PUSH_SUBS_FILE", "/data/push_subs.jsonl"),
             devices_path: env("GATE_DEVICES_FILE", "/data/devices.jsonl"),
             device_prefix: env("GATE_DEVICE_PREFIX", "wg"),
+            deny: deny::Deny::load(&env("GATE_DENY_FILE", "/data/deny.txt")),
             ntfy_public: env("NTFY_PUBLIC_URL", ""),
             ntfy: ntfy::Ntfy::new(
                 env("NTFY_URL", "https://ntfy.sh"),
@@ -2001,6 +2006,9 @@ async fn ui(
         n: pending.len(),
         cards,
         hist,
+        deny_rules: st.cfg.deny.rules.iter().map(|r| r.pattern.clone()).collect(),
+        deny_path: st.cfg.deny.path.clone(),
+        deny_error: st.cfg.deny.error.clone().unwrap_or_default(),
     });
     Html(page).into_response()
 }
@@ -3313,6 +3321,7 @@ mod setup_state_tests {
             session_hours: 24,
             session_secret: String::new(),
             retired_approve: Vec::new(),
+            deny: deny::Deny::default(),
         }
     }
 

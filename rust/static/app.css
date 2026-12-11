@@ -190,6 +190,10 @@ dialog .actions{margin-top:var(--s4)}
   padding:var(--s4);font-size:13.5px;margin-top:var(--s2)}
 .pushbox .state{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap;font-weight:550}
 .pushbox ol{margin:var(--s3) 0 0;padding-left:1.2rem;color:var(--dim);font-size:12.5px;line-height:1.8}
+.denylist{margin:var(--s3) 0 0;padding:0;list-style:none;display:flex;flex-wrap:wrap;gap:var(--s2)}
+.denylist li{background:var(--card-2);border:1px solid var(--line);border-radius:var(--r1);
+  padding:2px 8px;font-size:12.5px;font-family:var(--mono);color:var(--ink)}
+.denylist code{font-size:inherit;color:inherit;background:none;padding:0}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--dim-2);flex:0 0 auto}
 .dot.on{background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
 .dot.off{background:var(--danger);box-shadow:0 0 0 3px var(--danger-bg)}

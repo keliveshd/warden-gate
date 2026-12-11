@@ -89,23 +89,44 @@ trap cleanup EXIT INT TERM
 start_box() {
     local name="flow-$1-$RUN_ID" dir="$2" slot="$3"
     shift 3
-    local pub=$((BASE_PORT + 2 * slot))
-    local int=$((pub + 1))
     mkdir -p "$dir"
     # mktemp -d is 0700 root: the container runs as uid 10001 and could not
     # even open setup.json through it, which looks exactly like "not configured".
     chmod 755 "$(dirname "$dir")" "$dir"
     docker rm -f "$name" >/dev/null 2>&1 || true
-    if ! docker run -d --name "$name" \
-        -p "127.0.0.1:$pub:3200" -p "127.0.0.1:$int:3201" \
-        -v "$dir:/data" \
-        -e GATE_INTERNAL_PORT=3201 \
-        -e SETUP_FILE=/data/setup.json \
-        -e APPROVE_SECRET="$SECRET" \
-        "$@" "$IMAGE" >/dev/null; then
-        printf 'cannot start %s (port %s/%s busy?)\n' "$name" "$pub" "$int" >&2
-        return 1
-    fi
+    # A slot is a promise, not a fact: a killed container can leave its port
+    # held by a docker-proxy the daemon still believes in, and then the box
+    # silently cannot start. Walk forward to the next free pair instead of
+    # failing the scenario — and report the pair actually used.
+    local pub int try errf
+    errf="$(mktemp)"
+    for try in $(seq 0 8); do
+        pub=$((BASE_PORT + 2 * (slot + try)))
+        int=$((pub + 1))
+        if docker run -d --name "$name" \
+            -p "127.0.0.1:$pub:3200" -p "127.0.0.1:$int:3201" \
+            -v "$dir:/data" \
+            -e GATE_INTERNAL_PORT=3201 \
+            -e SETUP_FILE=/data/setup.json \
+            -e APPROVE_SECRET="$SECRET" \
+            "$@" "$IMAGE" >/dev/null 2>"$errf"; then
+            break
+        fi
+        # A docker run that failed for any reason other than the port is a
+        # real error; a missing stderr file is a docker/daemon hiccup and worth
+        # one more attempt rather than a failed suite.
+        if [[ -s "$errf" ]] && ! grep -q 'port is already allocated' "$errf"; then
+            cat "$errf" >&2
+            printf 'cannot start %s\n' "$name" >&2
+            return 1
+        fi
+        docker rm -f "$name" >/dev/null 2>&1 || true
+        if [[ "$try" == "8" ]]; then
+            printf 'no free port pair for %s near %s\n' "$name" "$BASE_PORT" >&2
+            return 1
+        fi
+    done
+    rm -f "$errf"
     local i
     for i in $(seq 1 40); do
         if curl -sf "http://127.0.0.1:$int/healthz" >/dev/null 2>&1; then
@@ -641,6 +662,53 @@ else
     bad "the audit export is served as text/csv" "$CT"
 fi
 expect_in "the console page offers the audit download" '/ui/audit.csv' "$INT7/ui" -b "$J7"
+
+# ── deny-list: a refused name never becomes a request ──────────────────────
+# The list is read at boot, so this box gets its own file and its own process:
+# rewriting deny.txt behind a running gate would only be read on the next start.
+D10="$(mktemp -d)/box10"
+mkdir -p "$D10"
+seed_setup "$D10" ''
+printf 'prod-db-root\n"#hashtag-item"\nflow-*\n' >"$D10/deny.txt"
+chmod 644 "$D10/deny.txt"
+fix_owner "$D10"
+read -r P10 I10 N10 <<<"$(start_box deny "$D10" 6)" || true
+if [[ -z "${P10:-}" ]]; then
+    bad "the deny box starts" "docker run failed"
+else
+    BOXES+=("$N10")
+    INT10="http://127.0.0.1:$I10"
+    PUB10="http://127.0.0.1:$P10"
+    J10="$(mktemp)"
+    login "$J10" "$I10" >/dev/null
+    expect_in "the console lists the rules in force" 'prod-db-root' "$INT10/ui" -b "$J10"
+    expect_in "the console lists every rule, quoted ones included" '#hashtag-item' "$INT10/ui" -b "$J10"
+    expect_in "the console names the file it read" '/data/deny.txt' "$INT10/ui" -b "$J10"
+    # No vault in this box, so the refusal has to come from the deny-list: a
+    # matching name is refused even though nothing could have been found.
+    expect_in "a denied name is refused by rule, not by lookup" 'deny list (rule \"prod-db-root\"' \
+        -X POST "$PUB10/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_request","arguments":{"term":"prod-db-root"}}}'
+    expect_in "a wildcard rule covers the family it names" 'deny list (rule \"flow-*\"' \
+        -X POST "$PUB10/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_request","arguments":{"term":"flow-anything"}}}'
+    if curl -s -X POST "$PUB10/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vault_request","arguments":{"term":"prod-db-root-backup"}}}' \
+        | grep -q 'deny list'; then
+        bad "a longer name is not caught by a shorter rule"
+    else
+        ok "a longer name is not caught by a shorter rule"
+    fi
+    # A rule that did not fire must not have filed anything either: the
+    # refusal happens before open_request, so the ledger stays empty.
+    LEDGER10="$(curl -s -b "$J10" "$INT10/ui/audit.csv")"
+    ROWS10="$(printf '%s' "$LEDGER10" | tail -n +2 | grep -c . || true)"
+    if [[ "$ROWS10" == "0" ]]; then
+        ok "a denied name files no request row"
+    else
+        bad "a denied name files no request row" "$(printf '%s' "$LEDGER10" | tail -n +2 | head -3)"
+    fi
+fi
 
 say "scenario 8 — rotating secrets does what the page says"
 # A box of its own, seeded with a secret the rest of the suite never uses: a

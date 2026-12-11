@@ -71,6 +71,24 @@
     <div class="acts">
       <a class="btn ghost" href="/ui/audit.csv">下载审计 CSV</a>
     </div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:var(--s3) 0">
+    <p class="dim" style="margin:0 0 var(--s2);font-size:12.5px">
+      拒绝清单（<kbd>{{ deny_path }}</kbd>）：命中规则的名字 agent 连申请都发不出去，
+      不会出现在审批页，也不占审批记录。整名匹配，<code>*</code> 匹配一段、<code>?</code> 匹配一个字符 ——
+      写 <code>prod-db-root</code> 不会误伤 <code>prod-db-root-backup</code>，要管一族就写 <code>prod-db-root*</code>。
+    </p>
+    {% if !deny_error.is_empty() %}
+    <p class="dim" style="margin:0 0 var(--s2);font-size:12.5px;color:var(--warn)">
+      拒绝清单没读成功：{{ deny_error }} —— 现在等同于没有清单。
+    </p>
+    {% endif %}
+    {% if !deny_rules.is_empty() %}
+    <ul class="denylist">
+      {% for r in deny_rules %}<li><code>{{ r }}</code></li>{% endfor %}
+    </ul>
+    {% else %}
+    <p class="dim" style="margin:0;font-size:12.5px">还没有规则：<kbd>{{ deny_path }}</kbd> 不存在或为空，当前不拦任何名字。</p>
+    {% endif %}
   </div>
 </details>
 <details class="adv" id="rotatewrap">

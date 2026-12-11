@@ -222,6 +222,36 @@ Run it from a NAS task scheduler or cron. It keeps the newest `KEEP` state
 snapshots and `KEEP_SRC` source snapshots, prints what it pruned, and exits
 non-zero if tar produced nothing.
 
+### Deny-list: the names an agent may never ask for
+
+`/data/deny.txt` is read once at boot. It lives in the data volume, so it
+survives `docker compose up -d` and travels with a volume backup — which also
+means the agent cannot see it, because it never gets a shell.
+
+```bash
+# write the file through the running container (uid 10001 owns /data)
+docker exec -i warden-gate sh -c 'cat > /data/deny.txt <<EOF
+# one pattern per line; whole-name, case-insensitive, * and ? only
+prod-db-root
+infra-*
+"#hashtag-item"
+EOF'
+docker compose restart warden-gate      # it is read at boot, not per request
+curl -s 127.0.0.1:3201/ui -b "wg_session=<cookie>" | grep -A3 denylist
+```
+
+A rule that fires is refused inside `vault_get` / `vault_request` before any
+lookup, so the approval page never sees it and `/data/requests.jsonl` does not
+grow. Two things the file does **not** do, on purpose:
+
+* it does not match substrings — `prod-db-root` leaves `prod-db-root-backup`
+  alone; write `prod-db-root*` if you mean the family;
+* it is not applied to `vault_store` — an agent that stores a name it may not
+  read would be a stranger loop than the one it closes.
+
+If the file exists but cannot be read, `/ui` says so instead of pretending the
+list is empty; a policy that silently loads nothing is worse than no policy.
+
 ### Restore drill — the one that has to be run, not read
 
 The point of a drill is the *count* afterwards, so the steps end in a number you

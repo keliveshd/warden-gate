@@ -175,6 +175,12 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             if term.is_empty() {
                 return Err("term is required".into());
             }
+            // Same early refusal as vault_request. A term is a substring, so
+            // this catches the exact-name case before any lookup; the item a
+            // substring resolves to is checked again below.
+            if let Some(why) = st.cfg.deny.refusal_message(&term) {
+                return Err(why);
+            }
             let (coll, _) = pick_collection(st, args, false)?;
             let items = st.collection_items(coll)?;
             if let Some(hit) = pick(&items, &term) {
@@ -193,6 +199,10 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             let first = personal
                 .first()
                 .ok_or_else(|| "nothing matches".to_string())?;
+            // Same rule as vault_request: denied names do not reach a human.
+            if let Some(why) = st.cfg.deny.refusal_message(first.name.as_str()) {
+                return Err(why);
+            }
             let (coll, _) = pick_collection(st, args, false)?;
             let req = st.open_request(&term, args, first, coll)?;
             Ok(text(json!({
@@ -207,6 +217,12 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             if term.is_empty() {
                 return Err("term is required".into());
             }
+            // Before the vault is touched: a denied term must not even cost a
+            // lookup, and must not fail with "vault not configured" instead of
+            // the reason the operator actually cares about.
+            if let Some(why) = st.cfg.deny.refusal_message(&term) {
+                return Err(why);
+            }
             let personal = st.personal_items(&term)?;
             if personal.is_empty() {
                 return Ok(text(
@@ -216,6 +232,11 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             let first = personal
                 .first()
                 .ok_or_else(|| "nothing matches".to_string())?;
+            // A denied name never reaches the approval page: the whole point of
+            // the list is that no human is bothered and no request is filed.
+            if let Some(why) = st.cfg.deny.refusal_message(first.name.as_str()) {
+                return Err(why);
+            }
             let (coll, _) = pick_collection(st, args, false)?;
             let req = st.open_request(&term, args, first, coll)?;
             Ok(text(

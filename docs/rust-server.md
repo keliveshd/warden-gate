@@ -67,6 +67,7 @@ Everything is read from the environment; `.env` is loaded by Compose, not by the
 | `COLLECTION_ID` / `COLLECTION_LABEL` | – / `AgentSecrets` | single-collection shorthand, still accepted |
 | `COLLECTIONS` | – | `<uuid>:<label>[,<uuid2>:<label2>]` — several collections, first is the default; overrides the shorthand |
 | label rules | – | labels are the addressing key: unique, no `:` or `,`, at most 8 entries; empty label falls back to the first 8 id characters |
+| `GATE_DENY_FILE` | `/data/deny.txt` | names the agent may never ask for: one case-insensitive glob per line, matched against the whole item name; a missing file denies nothing |
 | `GATE_TLS_INSECURE` | `0` | accept self-signed certs on `BW_HOST` (lab only) |
 
 ### Gate

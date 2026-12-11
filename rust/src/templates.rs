@@ -122,6 +122,14 @@ pub struct ConsolePage {
     pub cards: Vec<Card>,
     pub n: usize,
     pub hist: Vec<HistRow>,
+    /// Deny-list patterns in force, in file order (empty = nothing denied).
+    pub deny_rules: Vec<String>,
+    /// Where the list is read from, shown even when it is empty so the operator
+    /// knows which file to create.
+    pub deny_path: String,
+    /// Set when the file exists but could not be used: a policy that silently
+    /// failed to load is worse than no policy, so the page says so.
+    pub deny_error: String,
 }
 
 /// One bound device / channel, as `/ui/devices` renders it.
@@ -343,6 +351,9 @@ mod drift_tests {
                     by: "owner".into(),
                     at: "刚刚".into(),
                 }],
+                deny_rules: vec!["prod-db-root".into()],
+                deny_path: "/data/deny.txt".into(),
+                deny_error: String::new(),
             }),
             render(&DevicesPage {
                 toast: String::new(),

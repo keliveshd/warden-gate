@@ -117,7 +117,14 @@ sketch above, on purpose:
       `REQUEST_TTL_SECONDS`: a `vault_store` bypass window and a `vault_redeem`
       window that can differ from the grant's. `S`
 - [ ] Optional second approver for high-value items. `M`
-- [ ] Deny-list of item names the agent may never request. `S`
+- [x] Deny-list of item names the agent may never request. `S` · shipped, see
+      CHANGELOG. `GATE_DENY_FILE` (default `/data/deny.txt`), one case-insensitive
+      glob per line, matched against the **whole** item name; `*`/`?` only, so
+      `prod-db-root` does not catch `prod-db-root-backup`. Refused in `vault_get`
+      and `vault_request` *before* a request row exists or a human is paged, and
+      the rule in force is listed on `/ui`. Still open: it does not cover
+      `vault_store` (an agent storing a name it then cannot read would be a
+      stranger loop than the one it closes — see the next item).
 - [x] Structured audit export (`GET /ui/audit.csv`): one row per decision with
       id, four UTC timestamps, status, item, collection, agent, deciding channel
       and whether the grant was used. No secrets — columns are picked off named
