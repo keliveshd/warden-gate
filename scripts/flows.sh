@@ -92,6 +92,8 @@ start_box() {
     mkdir -p "$dir"
     # mktemp -d is 0700 root: the container runs as uid 10001 and could not
     # even open setup.json through it, which looks exactly like "not configured".
+    # `chmod` on the directory does not reach the files inside it, and chown
+    # must come first — afterwards it belongs to uid 10001 and we cannot chmod.
     chmod 755 "$(dirname "$dir")" "$dir"
     docker rm -f "$name" >/dev/null 2>&1 || true
     # A slot is a promise, not a fact: a killed container can leave its port
@@ -707,6 +709,81 @@ else
         ok "a denied name files no request row"
     else
         bad "a denied name files no request row" "$(printf '%s' "$LEDGER10" | tail -n +2 | head -3)"
+    fi
+fi
+
+# ── policy: what shape a grant may take ────────────────────────────────────
+# Same shape of box as the deny-list one: the file is read at boot, so this is
+# a process of its own. The ledger here is the seeded one, so the approval page
+# has real rows to offer.
+D11="$(mktemp -d)/box11"
+mkdir -p "$D11"
+seed_setup "$D11" ''
+seed_ledger "$D11"
+printf 'prod-db    clone\nstaging-* once\ngone-* deny\n' >"$D11/policy.txt"
+chmod 644 "$D11/policy.txt"
+fix_owner "$D11"
+read -r P11 I11 N11 <<<"$(start_box policy "$D11" 8)" || true
+if [[ -z "${P11:-}" ]]; then
+    bad "the policy box starts" "docker run failed"
+else
+    BOXES+=("$N11")
+    INT11="http://127.0.0.1:$I11"
+    PUB11="http://127.0.0.1:$P11"
+    J11="$(mktemp)"
+    login "$J11" "$I11" >/dev/null
+    expect_in "the console shows the policy in file order" 'prod-db → clone' "$INT11/ui" -b "$J11"
+    expect_in "and names the file the rules came from" '/data/policy.txt' "$INT11/ui" -b "$J11"
+    # `once` is offered for staging-db, `clone` is not.
+    ASK11="$(curl -s "$PUB11/approve?id=flowp1&mode=ask")"
+    if grep -q 'mode=once' <<<"$ASK11"; then
+        ok "a once-only name still offers a one-time grant"
+    else
+        bad "a once-only name still offers a one-time grant" "$ASK11"
+    fi
+    if grep -q 'mode=clone' <<<"$ASK11"; then
+        bad "a once-only name hides the clone button" "$(grep -o '克隆进集合' <<<"$ASK11" | head -1)"
+    else
+        ok "a once-only name hides the clone button"
+    fi
+    expect_in "and the page says which rule is in force" 'staging-*' "$PUB11/approve?id=flowp1&mode=ask"
+    # A clone link for that row is refused even though the signature is good:
+    # the policy is checked when the decision is made, not only when drawn.
+    if command -v openssl >/dev/null 2>&1; then
+        PCL="$(sign_link flowp1 clone 9999999999)"
+        expect "a hand-signed clone link is refused by policy" 403 "$PUB11/approve?id=flowp1&mode=clone&$PCL"
+        expect_in "and the refusal names the rule" '只允许一次性批准' "$PUB11/approve?id=flowp1&mode=clone&$PCL"
+    else
+        note "openssl is missing: skipped the hand-signed clone check"
+    fi
+    # The mirror image: a clone-only row offers no one-time grant.
+    ASK11P="$(curl -s "$PUB11/approve?id=flowp2&mode=ask")"
+    if grep -q 'mode=once' <<<"$ASK11P"; then
+        bad "a clone-only name hides the one-time button"
+    else
+        ok "a clone-only name hides the one-time button"
+    fi
+    if grep -q 'mode=clone' <<<"$ASK11P"; then
+        ok "a clone-only name offers the clone button"
+    else
+        bad "a clone-only name offers the clone button" "$ASK11P"
+    fi
+    # 拒绝 is never hidden: restricting approvals must not restrict refusing.
+    if grep -q 'mode=deny' <<<"$ASK11P"; then
+        ok "denying stays available on a restricted name"
+    else
+        bad "denying stays available on a restricted name"
+    fi
+    # A policy `deny` refuses at the MCP door, like the deny-list does.
+    expect_in "a policy deny refuses the request outright" 'deny list (rule \"gone-*\"' \
+        -X POST "$PUB11/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_request","arguments":{"term":"gone-thing"}}}'
+    if curl -s -X POST "$PUB11/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_request","arguments":{"term":"prod-db"}}}' \
+        | grep -q 'deny list'; then
+        bad "a clone-only name is not refused at the door"
+    else
+        ok "a clone-only name is not refused at the door"
     fi
 fi
 

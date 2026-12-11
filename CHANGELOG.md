@@ -3,6 +3,18 @@
 ## [Unreleased]
 
 ### Added
+- **Per-term policy: what shape a grant may take.** `GATE_POLICY_FILE` (default
+  `/data/policy.txt`) holds `<glob> <once|clone|deny>` per line, same matcher and
+  same whole-name rule as the deny-list, and **the first match wins** — so a
+  narrow exception is written above the family rule and the file reads top-down.
+  `once` allows only a one-time grant, `clone` only a clone into the collection;
+  both are enforced in `decide_as`, not just when drawing the page, so a link
+  signed before the file was tightened is refused. `deny` is the deny-list's
+  outcome: refused inside `vault_get`/`vault_request` before a request row
+  exists. Denying a grant is never restricted by a rule about approving. The
+  rules in force are listed on `/ui` under 生效规则, in order, and every
+  unparseable line is named there instead of being guessed at — one restart
+  fixes them all.
 - **Deny-list of item names.** `GATE_DENY_FILE` (default `/data/deny.txt`) holds
   one case-insensitive glob per line — `#` comments, `"…"` to keep a literal
   `#`, `*` and `?` the only metacharacters. A name is refused when the whole name

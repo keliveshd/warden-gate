@@ -136,7 +136,7 @@ impl Deny {
 
 /// Whole-string glob: `*` is any run, `?` is one character, everything else is
 /// literal and compared lowercase by the caller.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     // Iterative backtracking instead of recursion: a hostile pattern with many

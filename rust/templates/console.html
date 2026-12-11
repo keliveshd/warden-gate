@@ -89,6 +89,24 @@
     {% else %}
     <p class="dim" style="margin:0;font-size:12.5px">还没有规则：<kbd>{{ deny_path }}</kbd> 不存在或为空，当前不拦任何名字。</p>
     {% endif %}
+    <hr style="border:0;border-top:1px solid var(--line);margin:var(--s3) 0">
+    <p class="dim" style="margin:0 0 var(--s2);font-size:12.5px">
+      生效规则（<kbd>{{ policy_path }}</kbd>）：拒绝清单管「能不能给」，这里管「以什么形状给」——
+      <code>once</code> 只允许用一次、<code>clone</code> 只允许克隆进集合、<code>deny</code> 等同拒绝清单。
+      每行写 <code>模式 动作</code>，<b>自上而下第一条命中的生效</b>；改文件要重启容器。
+    </p>
+    {% if !policy_error.is_empty() %}
+    <p class="dim" style="margin:0 0 var(--s2);font-size:12.5px;color:var(--warn)">
+      策略没读全：{{ policy_error }} —— 跳过的行不生效，其余规则照常。
+    </p>
+    {% endif %}
+    {% if !policy_rules.is_empty() %}
+    <ul class="denylist">
+      {% for r in policy_rules %}<li><code>{{ r }}</code></li>{% endfor %}
+    </ul>
+    {% else %}
+    <p class="dim" style="margin:0;font-size:12.5px">还没有生效规则：<kbd>{{ policy_path }}</kbd> 不存在或为空，任何名字都能用一次或克隆。</p>
+    {% endif %}
   </div>
 </details>
 <details class="adv" id="rotatewrap">

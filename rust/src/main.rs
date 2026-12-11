@@ -2,6 +2,7 @@
 
 mod audit;
 mod deny;
+mod policy;
 mod backup;
 mod bw;
 mod console;
@@ -164,6 +165,9 @@ pub struct Config {
     /// Names the agent may never even ask for. Read once at startup, so the
     /// console can show exactly what is in force.
     pub deny: deny::Deny,
+    /// What shape a grant may take, per name. Read once at startup for the
+    /// same reason as the deny-list: the console must show what is in force.
+    pub policy: policy::Policy,
     /// Public base of the ntfy server, used for the app deep link and QR.
     pub ntfy_public: String,
     /// ntfy channel; empty `NTFY_TOPIC` disables it.
@@ -455,6 +459,7 @@ impl Config {
             devices_path: env("GATE_DEVICES_FILE", "/data/devices.jsonl"),
             device_prefix: env("GATE_DEVICE_PREFIX", "wg"),
             deny: deny::Deny::load(&env("GATE_DENY_FILE", "/data/deny.txt")),
+            policy: policy::Policy::load(&env("GATE_POLICY_FILE", "/data/policy.txt")),
             ntfy_public: env("NTFY_PUBLIC_URL", ""),
             ntfy: ntfy::Ntfy::new(
                 env("NTFY_URL", "https://ntfy.sh"),
@@ -950,6 +955,16 @@ impl AppState {
         if req.status != "pending" {
             return Err(DecideError::Already(req.status.clone()));
         }
+        // The policy decides what shape an approval may take. It is checked here
+        // rather than only when rendering the page: a link minted before the
+        // policy was tightened must not survive it.
+        if let Some(why) = self
+            .cfg
+            .policy
+            .mode_refusal_either(&req.term, &req.item_name, mode)
+        {
+            return Err(DecideError::Forbidden(why));
+        }
         let by = source.to_string();
         let result = match mode {
             "once" => {
@@ -1026,6 +1041,10 @@ pub enum DecideError {
     Vanished,
     /// The vault said no.
     Failed(String),
+    /// The policy said this shape is not allowed for this name. Separate from
+    /// `Failed`, which speaks for the vault: a 403 says "you may not", a 409
+    /// says "not now".
+    Forbidden(String),
 }
 
 impl DecideError {
@@ -1035,6 +1054,7 @@ impl DecideError {
             DecideError::Already(s) => s.as_str(),
             DecideError::Vanished => "vanished",
             DecideError::Failed(_) => "failed",
+            DecideError::Forbidden(_) => "forbidden",
         }
     }
 
@@ -1043,6 +1063,7 @@ impl DecideError {
             DecideError::Missing => String::new(),
             DecideError::Already(_) => String::new(),
             DecideError::Vanished => "保险库里已经找不到这一条了。".to_string(),
+            DecideError::Forbidden(why) => why.clone(),
             DecideError::Failed(e) => e.clone(),
         }
     }
@@ -1790,6 +1811,55 @@ async fn approve(
                 sign_for(&st, &q.id, mode, &q.dev)
             )
         };
+        // Only the shapes the policy allows are offered. A hidden button that
+        // would be refused on click is worse than no button: it reads as a
+        // server fault. `deny` is always offered — refusing is never blocked.
+        let allowed = st
+            .cfg
+            .policy
+            .action_for_either(&req.term, &req.item_name);
+        let offers = |mode: &str| match allowed {
+            Some(a) => a.allows(mode),
+            None => true,
+        };
+        let once_btn = if offers("once") {
+            format!(
+                r#"<a class="btn block" href="{}">用一次（10 分钟内可取）</a>"#,
+                link("once")
+            )
+        } else {
+            String::new()
+        };
+        let clone_btn = if offers("clone") {
+            format!(
+                r#"<a class="btn ghost block" href="{}">克隆进集合</a>"#,
+                link("clone")
+            )
+        } else {
+            String::new()
+        };
+        let policy_note = match allowed {
+            Some(a) => {
+                let rule = st
+                    .cfg
+                    .policy
+                    .rule_for_either(&req.term, &req.item_name)
+                    .map(|r| r.pattern.clone())
+                    .unwrap_or_default();
+                format!(
+                    r#"<p class="footer-note">策略：<code>{}</code> 命中 <code>{}</code> → {}，只允许{}</p>"#,
+                    html_escape(&req.term),
+                    html_escape(&rule),
+                    a.as_str(),
+                    match a {
+                        policy::Action::Once => "一次性批准",
+                        policy::Action::Clone => "克隆进集合",
+                        policy::Action::Deny => "任何批准（应被拒绝）",
+                    }
+                )
+            }
+            None => String::new(),
+        };
         let page = format!(
             r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -1804,10 +1874,9 @@ async fn approve(
 <p class="sub mono">{term}</p>
 <p class="sub">理由：{reason}</p>
 <div style="display:grid;gap:var(--s2);margin-top:var(--s4)">
-<a class="btn block" href="{once}">用一次（10 分钟内可取）</a>
-<a class="btn ghost block" href="{clone}">克隆进集合</a>
-<a class="btn danger block" href="{deny}">拒绝</a>
+{once_btn}{clone_btn}<a class="btn danger block" href="{deny}">拒绝</a>
 </div>
+{policy_note}
 <p class="footer-note">链接带签名，15 分钟内有效，用过即废。</p>
 </div></main></body></html>"##,
             name = html_escape(&req.item_name),
@@ -1818,8 +1887,9 @@ async fn approve(
             } else {
                 html_escape(&req.reason)
             },
-            once = link("once"),
-            clone = link("clone"),
+            once_btn = once_btn,
+            clone_btn = clone_btn,
+            policy_note = policy_note,
             deny = link("deny"),
         );
         return Html(page).into_response();
@@ -2009,6 +2079,15 @@ async fn ui(
         deny_rules: st.cfg.deny.rules.iter().map(|r| r.pattern.clone()).collect(),
         deny_path: st.cfg.deny.path.clone(),
         deny_error: st.cfg.deny.error.clone().unwrap_or_default(),
+        policy_rules: st
+            .cfg
+            .policy
+            .rules
+            .iter()
+            .map(|r| format!("{} → {}", r.pattern, r.action.as_str()))
+            .collect(),
+        policy_path: st.cfg.policy.path.clone(),
+        policy_error: st.cfg.policy.error.clone().unwrap_or_default(),
     });
     Html(page).into_response()
 }
@@ -3322,6 +3401,7 @@ mod setup_state_tests {
             session_secret: String::new(),
             retired_approve: Vec::new(),
             deny: deny::Deny::default(),
+            policy: policy::Policy::default(),
         }
     }
 

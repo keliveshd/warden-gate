@@ -131,6 +131,32 @@ prod-db-root
 infra-*
 ```
 
+### What shape a grant may take
+
+The deny-list answers *may this ever be handed over*; `/data/policy.txt` (or
+`GATE_POLICY_FILE`) answers *in what shape*. One rule per line, `pattern action`,
+same glob matcher and same whole-name rule as the deny-list. **The first match
+wins**, so the file reads top-down and a narrow rule above a broad one is the whole
+mechanism for exceptions.
+
+| action | effect |
+| --- | --- |
+| `once` | only a one-time grant; the approval page hides "克隆进集合" and a clone link is refused even if it was minted earlier |
+| `clone` | only a clone into the collection; a one-time lend is refused |
+| `deny` | same outcome as the deny-list: refused inside `vault_get`/`vault_request` before a request row exists |
+
+```text
+# /data/policy.txt — first match wins
+prod-db-root    clone        # the exception, written above the family rule
+prod-*          once
+infra-*         once
+staging-*       clone
+```
+
+`deny` never blocks *refusing* a request: denying a grant must always be possible.
+The rules in force, in order, are on `/ui` under 生效规则, and a line that cannot be
+parsed is named there instead of being guessed at.
+
 An account with 2FA turned on cannot log in unattended: use its **personal API key**
 (`client_id` + `secret`), which the wizard accepts next to the password. The wizard
 proves the login before writing anything, then restarts the process itself — if it

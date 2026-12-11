@@ -203,6 +203,9 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             if let Some(why) = st.cfg.deny.refusal_message(first.name.as_str()) {
                 return Err(why);
             }
+            if let Some(why) = st.cfg.policy.refusal_message(first.name.as_str()) {
+                return Err(why);
+            }
             let (coll, _) = pick_collection(st, args, false)?;
             let req = st.open_request(&term, args, first, coll)?;
             Ok(text(json!({
@@ -223,6 +226,12 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             if let Some(why) = st.cfg.deny.refusal_message(&term) {
                 return Err(why);
             }
+            // A policy may forbid the request outright; refusing here means no
+            // request row and no page. `once`/`clone` still allow asking — the
+            // shape is chosen later, and the policy is re-checked then.
+            if let Some(why) = st.cfg.policy.refusal_message(&term) {
+                return Err(why);
+            }
             let personal = st.personal_items(&term)?;
             if personal.is_empty() {
                 return Ok(text(
@@ -235,6 +244,9 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
             // A denied name never reaches the approval page: the whole point of
             // the list is that no human is bothered and no request is filed.
             if let Some(why) = st.cfg.deny.refusal_message(first.name.as_str()) {
+                return Err(why);
+            }
+            if let Some(why) = st.cfg.policy.refusal_message(first.name.as_str()) {
                 return Err(why);
             }
             let (coll, _) = pick_collection(st, args, false)?;

@@ -111,8 +111,14 @@ sketch above, on purpose:
 
 ## 0.6 — policy and reach, after 0.5
 
-- [ ] Per-term policy: `prefix:*` → `once | clone | deny`, from a file, shown on
-      `/ui` as "生效规则". `M`
+- [x] Per-term policy: `prefix:*` → `once | clone | deny`, from a file, shown on
+      `/ui` as "生效规则". `M` · shipped, see CHANGELOG. `GATE_POLICY_FILE`
+      (default `/data/policy.txt`), `<glob> <action>` per line with the deny-list's
+      whole-name matcher and **first match wins**. `once`/`clone` are enforced in
+      `decide_as` — an approval link minted before the file was tightened is
+      refused — and the approval page only offers the allowed shapes; `deny`
+      refuses inside `vault_get`/`vault_request` before a request row exists.
+      Denying is never restricted by a rule about approving.
 - [ ] TTL per request type, beyond today's global `ONCE_TTL_SECONDS` /
       `REQUEST_TTL_SECONDS`: a `vault_store` bypass window and a `vault_redeem`
       window that can differ from the grant's. `S`

@@ -130,6 +130,11 @@ pub struct ConsolePage {
     /// Set when the file exists but could not be used: a policy that silently
     /// failed to load is worse than no policy, so the page says so.
     pub deny_error: String,
+    /// `pattern → action` in file order, as displayed on `/ui`. First match
+    /// wins, so the order on screen is the policy.
+    pub policy_rules: Vec<String>,
+    pub policy_path: String,
+    pub policy_error: String,
 }
 
 /// One bound device / channel, as `/ui/devices` renders it.
@@ -354,6 +359,9 @@ mod drift_tests {
                 deny_rules: vec!["prod-db-root".into()],
                 deny_path: "/data/deny.txt".into(),
                 deny_error: String::new(),
+                policy_rules: vec!["prod-* once".into()],
+                policy_path: "/data/policy.txt".into(),
+                policy_error: String::new(),
             }),
             render(&DevicesPage {
                 toast: String::new(),

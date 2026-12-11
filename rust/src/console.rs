@@ -1166,6 +1166,12 @@ pub(crate) fn decide_error_page(state: &str, detail: &str, id: &str) -> Response
             "原件已经不在保险库",
             format!("审批记录还在，但保险库里对应条目被删除了。{id_line}"),
         ),
+        "forbidden" => (
+            StatusCode::FORBIDDEN,
+            "warn",
+            "策略不允许这次操作",
+            format!("{detail}（{id_line}）"),
+        ),
         "clone_failed" | "failed" => (
             StatusCode::CONFLICT,
             "err",
