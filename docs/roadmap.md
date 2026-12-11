@@ -121,7 +121,7 @@ sketch above, on purpose:
 - [x] Structured audit export (`GET /ui/audit.csv`): one row per decision with
       id, four UTC timestamps, status, item, collection, agent, deciding channel
       and whether the grant was used. No secrets — columns are picked off named
-      fields, so `reason` never ships. `S` · shipped in 0.5.1
+      fields, so `reason` never ships. `S` · shipped, see CHANGELOG
 - [ ] Structured logs (one JSON line per request: route, status, duration,
       request id; secrets never logged). `M`
 
