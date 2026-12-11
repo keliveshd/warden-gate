@@ -2,7 +2,63 @@
 
 ## [Unreleased]
 
+### Added
+- **Backup and restore of gate state.** `/ui` → 备份与恢复: **下载备份** returns
+  one `warden-gate-backup/1` JSON file (devices, ledger, push subscriptions and
+  the non-secret half of the config), **恢复** takes that file back behind a
+  typed `恢复`. Import is additive by id — existing rows are skipped, never
+  overwritten — and the response reports `added / skipped` per section. Secrets
+  (vault password, user key, client secret, `APPROVE_SECRET`, gate token,
+  console password) are never in the file; the flows suite asserts that by
+  grepping for those field names.
+- **Audit export** (`GET /ui/audit.csv`, button 下载审计 CSV in 备份与恢复).
+  One RFC 4180 row per ledger entry — id, four UTC timestamps, status, term,
+  item name, collection, agent, deciding channel, whether the grant was used.
+  Columns are picked off named fields of `Request`, so `reason` and the raw
+  JSON never reach the file and a secret cannot ride along; `scripts/flows.sh`
+  asserts that by grepping the download for the six secret field names. The
+  page spells out the difference the two exports have: the audit CSV is what
+  you hand to someone else, the backup bundle is what you keep.
+- `scripts/backup-data.sh` snapshots the data directory and prunes `data-*` and
+  `src-*` archives under separate budgets (`KEEP`, `KEEP_SRC`), so a backups
+  directory cannot silently fill up with source tarballs and no state.
+- **密钥轮换** (`POST /ui/rotate`, panel 安全 · 密钥轮换 on `/ui`). Rotates the
+  approval/link signing secret or the shared bearer token without touching
+  `docker-compose`. Requires a console session, a `what` of `approve`/`token`
+  and the typed word `轮换`; the body is parsed as JSON, so a plain form post
+  can never fire it. The new token is returned exactly once and never echoed
+  for the approval secret (only a sha256 fingerprint). Retired approval secrets
+  are kept (three deep, in `retired_approve`) so a pending link signed with the
+  old value answers **410 密钥已经轮换** instead of a bare 403 — after a restart
+  too. The first rotation also mints `session_secret`, because rotating the
+  approval secret otherwise invalidates every console session; that first one
+  asks for a relogin (`relogin:true`), later ones do not.
+
 ### Fixed
+- A restore could look like data loss: `Store::open` drops a ledger line it
+  cannot parse, and the next append rewrites the file from memory, so an id the
+  live box has already forgotten can never be restored. The import now reports
+  those ids in `report.refused` and the console says how many rows "这台机器已经不
+  认（旧版本写入或写坏的行）" — the archive keeps them, the gate does not pretend
+  it can take them back. Duplicates are *not* refusals (a replayed bundle skips
+  them, which is the point), so `refused` stays empty on a clean round trip
+  instead of listing every id that was already there.
+- `devices.jsonl` grew a line per QR scan **and** per push upsert, so production
+  reached 38 lines holding 3 devices. Reads were always right (last line wins),
+  but every save snapshotted the duplicates back, so the file only got longer.
+  `Devices::open` now notices that the file held more lines than it produced
+  devices and rewrites it once, at startup, when no append can race it.
+- Device rows now carry the Web Push `p256dh` and `auth` halves of the browser
+  subscription. Without them a restored push row is a channel that can never
+  deliver, because `VAPID_PRIVATE_KEY` lives in `.env` and does not travel with
+  a restore.
+- A rotation (or any wizard re-run) opened `/setup` again on every deployment
+  that left `APPROVE_SECRET` unset — which is every box that authenticates at
+  the edge — and the wizard blanks `ui_pass`, so the console became unusable.
+  The merge now writes the live secret through to `setup.json` and mints one
+  when only the placeholder was configured.
+- `needs_setup` is also false once `session_secret` exists: a box that rotated
+  is by definition configured.
 - `GET /` answered 404 even though the console lives at `/ui`: a bare host name
   looked broken. It now runs the same guard chain (`/ui/init` → `/setup` →
   login) and lands the browser on the console.

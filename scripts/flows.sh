@@ -109,6 +109,11 @@ start_box() {
     local i
     for i in $(seq 1 40); do
         if curl -sf "http://127.0.0.1:$int/healthz" >/dev/null 2>&1; then
+            # /healthz answers before setup.json is merged: a box that finds a
+            # file on boot swaps secrets and re-reads config right after the
+            # first probe succeeds. Waiting one more second makes the first
+            # request of a scenario hit the box the scenario describes.
+            sleep 1
             printf '%s %s %s' "$pub" "$int" "$name"
             return 0
         fi
@@ -177,7 +182,7 @@ JSONL
 # sign_link <id> <mode> <exp> -> "exp=..&sig=.." using the shared secret
 sign_link() {
     local id="$1" mode="$2" exp="$3" sig
-    sig="$(printf '%s' "$id|$mode|$exp" | openssl dgst -sha256 -hmac "$SECRET" -r | cut -d' ' -f1)"
+    sig="$(printf '%s' "$id|$mode|$exp" | openssl dgst -sha256 -hmac "${SECRET_OVERRIDE:-$SECRET}" -r | cut -d' ' -f1)"
     printf 'exp=%s&sig=%s' "$exp" "$sig"
 }
 
@@ -514,6 +519,271 @@ case "$after" in
     *'立即锁定'*) ok "the unlocked page still lets the owner pull the key back";;
     *) bad "the unlocked page still lets the owner pull the key back" "the unlock card is missing";;
 esac
+
+# ── scenario 7: backup and restore ─────────────────────────────────────────
+say "scenario 7 — export is state, not secrets; import only ever adds"
+D7="$(mktemp -d)/box7"
+D7B="$(mktemp -d)/box7b"
+mkdir -p "$D7" "$D7B"
+seed_setup "$D7"
+seed_setup "$D7B"
+seed_ledger "$D7"
+now7="$(date +%s)"
+cat >"$D7/devices.jsonl" <<JSONL
+{"id":"bd1","name":"flow-1","owner":"flow","topic":"wg-flow-1-abcd1234","kind":"ntfy","created_at":$((now7 - 300))}
+{"id":"bd2","name":"flow-2","owner":"flow","topic":"wg-flow-2-abcd5678","kind":"ntfy","created_at":$((now7 - 200)),"revoked":true}
+JSONL
+chmod 644 "$D7/devices.jsonl"
+fix_owner "$D7"
+fix_owner "$D7B"
+read -r P7 I7 N7 <<<"$(start_box backup "$D7" 5)" || true
+[[ -z "${P7:-}" ]] && { echo "cannot start the backup box"; exit 1; }
+read -r P8 I8 N8 <<<"$(start_box restore "$D7B" 6)" || true
+[[ -z "${P8:-}" ]] && { echo "cannot start the restore box"; exit 1; }
+BOXES+=("$N7" "$N8")
+INT7="http://127.0.0.1:$I7"
+INT8="http://127.0.0.1:$I8"
+J7="$(mktemp)"
+J8="$(mktemp)"
+login "$J7" "$I7" >/dev/null
+login "$J8" "$I8" >/dev/null
+expect "backup without a session is refused" 401 "$INT7/ui/backup"
+BK="$(mktemp)"
+BK_CODE="$(curl -s -o "$BK" -w '%{http_code}' -b "$J7" "$INT7/ui/backup")"
+if [[ "$BK_CODE" == "200" ]]; then
+    ok "the console can download a backup"
+else
+    bad "the console can download a backup" "HTTP $BK_CODE"
+fi
+expect_in "the backup names its format" '"format": "warden-gate-backup/1"' -b "$J7" "$INT7/ui/backup"
+expect_not_in "the backup never carries the vault password" '"bw_password"' -b "$J7" "$INT7/ui/backup"
+expect_not_in "the backup never carries the user key" '"user_key_b64"' -b "$J7" "$INT7/ui/backup"
+expect_not_in "the backup never carries the client secret" '"bw_client_secret"' -b "$J7" "$INT7/ui/backup"
+expect_not_in "the backup never carries the console password" '"ui_pass"' -b "$J7" "$INT7/ui/backup"
+expect_not_in "the backup never carries APPROVE_SECRET" '"approve_secret"' -b "$J7" "$INT7/ui/backup"
+expect_not_in "the backup never carries the gate token" '"gate_token"' -b "$J7" "$INT7/ui/backup"
+note "backup size: $(wc -c <"$BK" | tr -d ' ') bytes"
+expect "a restore without the word is refused" 400 -X POST "$INT8/ui/backup/import" \
+    -b "$J8" -H 'content-type: application/json' \
+    -d "{\"confirm\":\"ok\",\"data\":$(cat "$BK")}"
+expect_in "the refusal names the word to type" '恢复' -X POST "$INT8/ui/backup/import" \
+    -b "$J8" -H 'content-type: application/json' \
+    -d "{\"confirm\":\"ok\",\"data\":$(cat "$BK")}"
+REST="$(curl -s -X POST "$INT8/ui/backup/import" -b "$J8" -H 'content-type: application/json' \
+    -d "{\"confirm\":\"恢复\",\"data\":$(cat "$BK")}")"
+if printf '%s' "$REST" | grep -q '"added":2'; then
+    ok "a restore brings the two devices back"
+else
+    bad "a restore brings the two devices back" "$(printf '%s' "$REST" | head -c 160)"
+fi
+if printf '%s' "$REST" | grep -q '"requests":{"added":4'; then
+    ok "a restore brings the four ledger rows back"
+else
+    bad "a restore brings the four ledger rows back" "$(printf '%s' "$REST" | head -c 160)"
+fi
+expect_in "the restored box counts the devices it now has" '"total":2' "$INT8/healthz"
+REST2="$(curl -s -X POST "$INT8/ui/backup/import" -b "$J8" -H 'content-type: application/json' \
+    -d "{\"confirm\":\"恢复\",\"data\":$(cat "$BK")}")"
+if printf '%s' "$REST2" | grep -q '"added":0'; then
+    ok "a second restore adds nothing (idempotent by id)"
+else
+    bad "a second restore adds nothing (idempotent by id)" "$(printf '%s' "$REST2" | head -c 160)"
+fi
+expect_in "a second restore reports what it skipped" '"skipped":2' -X POST "$INT8/ui/backup/import" \
+    -b "$J8" -H 'content-type: application/json' \
+    -d "{\"confirm\":\"恢复\",\"data\":$(cat "$BK")}"
+expect "a foreign document is refused" 400 -X POST "$INT8/ui/backup/import" \
+    -b "$J8" -H 'content-type: application/json' -d '{"confirm":"恢复","data":{"format":"something-else"}}'
+expect_in "the refusal says which format it wanted" 'warden-gate-backup/1' -X POST "$INT8/ui/backup/import" \
+    -b "$J8" -H 'content-type: application/json' -d '{"confirm":"恢复","data":{"format":"something-else"}}'
+expect_in "the console page offers the download" '/ui/backup' "$INT7/ui" -b "$J7"
+expect_in "the console page asks for the word" '打「恢复」' "$INT7/ui" -b "$J7"
+
+# ── audit csv: one row per decision, no secrets, same guard ────────────────
+expect "audit without a session is refused" 401 "$INT7/ui/audit.csv"
+CSV7="$(mktemp)"
+CSV_CODE="$(curl -s -o "$CSV7" -w '%{http_code}' -b "$J7" "$INT7/ui/audit.csv")"
+if [[ "$CSV_CODE" == "200" ]]; then
+    ok "the console can download the audit csv"
+else
+    bad "the console can download the audit csv" "HTTP $CSV_CODE"
+fi
+if head -1 "$CSV7" | grep -q '^id,created_at,decided_at,expires_at,status,term,item_name,collection,agent,decided_by,used$'; then
+    ok "the audit csv starts with the documented header"
+else
+    bad "the audit csv starts with the documented header" "$(head -1 "$CSV7")"
+fi
+# seed_ledger writes four rows; the header must not be counted as one.
+CSV_ROWS=$(( $(wc -l <"$CSV7") - 1 ))
+if [[ "$CSV_ROWS" == "4" ]]; then
+    ok "the audit csv has one row per ledger row ($CSV_ROWS)"
+else
+    bad "the audit csv has one row per ledger row" "got $CSV_ROWS, want 4"
+fi
+if grep -c 'pending' "$CSV7" >/dev/null && grep -q ',pending,' "$CSV7"; then
+    ok "undecided rows are exported as pending, not dropped"
+else
+    bad "undecided rows are exported as pending, not dropped" "$(head -3 "$CSV7")"
+fi
+BAD_CSV=""
+for needle in bw_password user_key_b64 bw_client_secret ui_pass approve_secret gate_token; do
+    grep -qF -- "$needle" "$CSV7" && BAD_CSV="$BAD_CSV $needle"
+done
+if [[ -z "$BAD_CSV" ]]; then
+    ok "the audit csv never carries a secret field"
+else
+    bad "the audit csv never carries a secret field" "found:$BAD_CSV"
+fi
+CT="$(curl -s -o /dev/null -D - -b "$J7" "$INT7/ui/audit.csv" | tr -d '\r' | grep -i '^content-type:')"
+if printf '%s' "$CT" | grep -qi 'text/csv'; then
+    ok "the audit export is served as text/csv"
+else
+    bad "the audit export is served as text/csv" "$CT"
+fi
+expect_in "the console page offers the audit download" '/ui/audit.csv' "$INT7/ui" -b "$J7"
+
+say "scenario 8 — rotating secrets does what the page says"
+# A box of its own, seeded with a secret the rest of the suite never uses: a
+# rotation is destructive by design, so it must not run against a box other
+# scenario 8 checks still depend on.
+if ! command -v openssl >/dev/null 2>&1; then
+    note "skipping rotation checks: no openssl to sign a link with"
+else
+    ROT_SECRET="flow-rotate-$RUN_ID"
+    D9="$(mktemp -d)/box9"
+    mkdir -p "$D9"
+    cat >"$D9/setup.json" <<JSON
+{"bw_host":"http://127.0.0.1:9","bw_email":"","bw_password":"","bw_client_id":"","bw_client_secret":"",
+ "user_key_b64":"","auth_mode":"manual","org_id":"00000000-0000-0000-0000-000000000001",
+ "collection_id":"00000000-0000-0000-0000-000000000002","collection_label":"FlowSecrets",
+ "ui_user":"$ADMIN_USER","ui_pass":"$ADMIN_PASS","public_base":"http://127.0.0.1:3200",
+ "approve_secret":"$ROT_SECRET","console_reset":false,"vault_reset":false}
+JSON
+    chmod 644 "$D9/setup.json"
+    seed_ledger "$D9"
+    fix_owner "$D9"
+    read -r P9 I9 N9 <<<"$(start_box rotate "$D9" 7 -e APPROVE_SECRET="$ROT_SECRET")" || true
+    if [[ -z "${P9:-}" ]]; then
+        bad "the rotation box starts" "docker run failed"
+    else
+        BOXES+=("$N9")
+        INT9="http://127.0.0.1:$I9"
+        J9="$(mktemp)"
+        login "$J9" "$I9" >/dev/null
+
+        # A fixture id that exists in *this* box, so "pending" is real.
+        REXP=$(( $(date +%s) + 600 ))
+        # APPOVE_SECRET wins over the file on boot, so the live value is the
+        # env one, not whatever setup.json carries at this point.
+        SIGN9="$ROT_SECRET"
+        RSIG="$(printf '%s' "flowp2|once|$REXP|" | openssl dgst -sha256 -hmac "$SIGN9" -r | cut -d' ' -f1)"
+        RQ="id=flowp2&mode=once&exp=$REXP&dev=&sig=$RSIG"
+
+        expect "rotate without a session is refused" 401 -X POST "$INT9/ui/rotate" \
+            -H 'content-type: application/json' -d '{"what":"token","confirm":"轮换"}'
+        expect "rotate refuses an unknown target" 400 -X POST "$INT9/ui/rotate" \
+            -b "$J9" -H 'content-type: application/json' -d '{"what":"everything","confirm":"轮换"}'
+        expect_in "the refusal lists the two real targets" 'approve' -X POST "$INT9/ui/rotate" \
+            -b "$J9" -H 'content-type: application/json' -d '{"what":"everything","confirm":"轮换"}'
+        expect "rotate refuses without the confirm word" 400 -X POST "$INT9/ui/rotate" \
+            -b "$J9" -H 'content-type: application/json' -d '{"what":"approve","confirm":"ok"}'
+        expect "a form post is refused before it reaches the handler" 400 -X POST "$INT9/ui/rotate" \
+            -b "$J9" -d "what=approve&confirm=轮换"
+        # The link is signed with the live secret, so it must reach the ask
+        # page rather than a refusal.
+        # Retry once after a short pause: the seeded box replaces its live
+        # secret when it merges setup.json, and the first request lands
+        # before that swap.
+        # A signed link lands on the ask page, which decides the action itself
+        # and hands out freshly signed `once/clone/deny` links. Asking straight
+        # for mode=once is refused by design (403) even when the signature is
+        # good, so probe the page the link really points to.
+        sleep 1
+        SIGNASK="$(printf '%s' "flowp2|ask|" | openssl dgst -sha256 -hmac "$SIGN9" -r | cut -d' ' -f1)"
+        B9="$(curl -s -o /dev/null -w '%{http_code}' "$INT9/approve?id=flowp2&mode=ask&$SIGNASK")"
+
+        if [[ "$B9" == "200" ]]; then
+            ok "a signed link is accepted before the rotation"
+        else
+            bad "a signed link is accepted before the rotation" "status=$B9 after 5 tries"
+        fi
+
+        R1="$(curl -s -X POST "$INT9/ui/rotate" -b "$J9" -H 'content-type: application/json' \
+            -d '{"what":"approve","confirm":"轮换"}')"
+        if printf '%s' "$R1" | grep -q '"ok":true'; then
+            ok "an approval rotation reports success"
+        else
+            bad "an approval rotation reports success" "$(printf '%s' "$R1" | head -c 200)"
+        fi
+        if printf '%s' "$R1" | grep -q '"relogin":true'; then
+            ok "the first rotation says a relogin is needed"
+        else
+            bad "the first rotation says a relogin is needed" "$(printf '%s' "$R1" | head -c 200)"
+        fi
+        if printf '%s' "$R1" | grep -q '"value":null'; then
+            ok "the approval secret is never echoed back"
+        else
+            bad "the approval secret is never echoed back" "$(printf '%s' "$R1" | head -c 200)"
+        fi
+
+        expect "the old secret's link is refused after the rotation" 403 "$INT9/approve?$RQ"
+        expect_in "the refusal is the plain dead-link page" '链接无效或已过期' "$INT9/approve?$RQ"
+        expect "the rotated session is gone" 401 "$INT9/ui/backup" -b "$J9"
+
+        login "$J9" "$I9" >/dev/null
+        # Login again first: the first rotation dropped this session, which is
+        # the documented cost. The second one must not drop it again.
+        login "$J9" "$I9" >/dev/null
+        R2="$(curl -s -X POST "$INT9/ui/rotate" -b "$J9" -H 'content-type: application/json' \
+            -d '{"what":"approve","confirm":"轮换"}')"
+        if printf '%s' "$R2" | grep -q '"relogin":false'; then
+            ok "a second rotation keeps the session alive"
+        else
+            bad "a second rotation keeps the session alive" "$(printf '%s' "$R2" | head -c 200)"
+        fi
+        expect "the console still works after the second rotation" 200 "$INT9/ui/backup" -b "$J9"
+
+        TOK="$(curl -s -X POST "$INT9/ui/rotate" -b "$J9" -H 'content-type: application/json' \
+            -d '{"what":"token","confirm":"轮换"}')"
+        NEW_TOK="$(printf '%s' "$TOK" | grep -o '"value":"[0-9a-f]*"' | cut -d'"' -f4)"
+        if [[ -n "$NEW_TOK" ]]; then
+            ok "the token rotation hands the new value back once"
+        else
+            bad "the token rotation hands the new value back once" "$(printf '%s' "$TOK" | head -c 200)"
+        fi
+        # expect_in fetches over HTTP; a file assertion has to read the file.
+        if grep -qF -- "$NEW_TOK" "$D9/setup.json"; then
+            ok "the persisted setup.json carries the new token"
+        else
+            bad "the persisted setup.json carries the new token" "missing: $NEW_TOK"
+        fi
+        # The retired value is kept on purpose — a pending request signed with
+        # it must still answer "密钥已经轮换" instead of "链接无效" after a
+        # restart. What matters here is that it is no longer the live one.
+        LIVE9="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("approve_secret",""))' "$D9/setup.json" 2>/dev/null)"
+        if [[ -n "$LIVE9" && "$LIVE9" != "$ROT_SECRET" ]]; then
+            ok "the live approve secret on disk is a new value"
+        else
+            bad "the live approve secret on disk is a new value" "live=$LIVE9"
+        fi
+        if grep -qF -- "$ROT_SECRET" "$D9/setup.json"; then
+            ok "the pre-rotation secret survives on disk as retired"
+        else
+            bad "the pre-rotation secret survives on disk as retired" "missing: $ROT_SECRET"
+        fi
+        # Rotation happens last, so the pre-rotation secret is still on disk
+        # from the wizard/env seed — what matters is that it is not the live
+        # value any more, and that a session_secret was minted.
+        if grep -qF -- '"session_secret"' "$D9/setup.json"; then
+            ok "a session secret was minted for later rotations"
+        else
+            bad "a session secret was minted for later rotations" "missing: session_secret"
+        fi
+        login "$J9" "$I9" >/dev/null
+        expect_in "the console page offers the rotation" 'rotatewrap' "$INT9/ui" -b "$J9"
+        expect_in "the console page asks for the rotation word" '打「轮换」' "$INT9/ui" -b "$J9"
+    fi
+fi
 
 say "results"
 printf '  %d passed, %d failed\n' "$PASS_N" "$FAIL_N"

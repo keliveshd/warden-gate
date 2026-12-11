@@ -289,6 +289,26 @@ impl Pusher {
             .clone()
     }
 
+    /// Additive import from a backup: endpoints that already exist are skipped.
+    pub fn merge(&self, incoming: Vec<Subscription>) -> (usize, usize) {
+        let (mut added, mut skipped) = (0, 0);
+        {
+            let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+            for s in incoming {
+                if s.endpoint.trim().is_empty() || subs.iter().any(|x| x.endpoint == s.endpoint) {
+                    skipped += 1;
+                    continue;
+                }
+                subs.push(s);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.save();
+        }
+        (added, skipped)
+    }
+
     pub fn count(&self) -> usize {
         self.subs.lock().map(|s| s.len()).unwrap_or(0)
     }

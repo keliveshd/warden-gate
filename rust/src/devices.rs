@@ -37,6 +37,14 @@ pub struct Device {
     /// Rendered machine name ("iPhone", "Android", ...) for display only.
     #[serde(default)]
     pub platform: String,
+    /// Web Push encryption material, base64url: the browser's `p256dh` and
+    /// `auth` halves of its subscription. Empty for ntfy and pwa rows. Without
+    /// these a push row restores as a dead channel, which is why they travel
+    /// with the backup while the signing key (`VAPID_PRIVATE_KEY`) does not.
+    #[serde(default)]
+    pub p256dh: String,
+    #[serde(default)]
+    pub auth: String,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
@@ -122,11 +130,13 @@ impl Devices {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let mut rows: Vec<Device> = Vec::new();
+        let mut lines = 0usize;
         if let Ok(f) = File::open(&path) {
             for line in BufReader::new(f).lines().map_while(|l| l.ok()) {
                 if line.trim().is_empty() {
                     continue;
                 }
+                lines += 1;
                 if let Ok(d) = serde_json::from_str::<Device>(&line) {
                     // last line wins, so `add`/`revoke`/`rotate` are appends
                     match rows.iter().position(|r| r.id == d.id) {
@@ -136,9 +146,45 @@ impl Devices {
                 }
             }
         }
-        Self {
+        // The file was append-only from both ends: every QR scan wrote a row and
+        // every upsert pushed another, so production reached 38 lines holding 3
+        // devices. Reads were always right (last line wins); every *write* then
+        // snapshotted the duplicates back, which is why the pile only grew.
+        // Collapsing here fixes the file and the memory view in one place.
+        let me = Self {
             path,
             rows: Mutex::new(rows),
+        };
+        me.compact_if_stale(lines);
+        me
+    }
+
+    /// Rewrite the file once when `open` had to drop superseded lines. A
+    /// rewrite is safe at startup — nobody holds a reference to the old rows
+    /// yet — and it is the only moment the file can be shrunk without racing
+    /// an append. `lines` is how many non-empty lines the file held; `rows`
+    /// already has one entry per id, so a larger `lines` means stale dupes.
+    fn compact_if_stale(&self, lines: usize) {
+        let rows = self.rows.lock().expect("devices lock");
+        if lines <= rows.len() {
+            return;
+        }
+        eprintln!(
+            "devices: {} stored line(s) collapsed to {} device(s)",
+            lines,
+            rows.len()
+        );
+        self.save(&rows);
+        // A rewrite that could not run is not fatal — reads are already right
+        // and the next append still lands — but it must not be silent either:
+        // the file stays bloated, and after a chown fix it needs another start.
+        let still = std::fs::read_to_string(&self.path)
+            .map(|t| t.lines().count())
+            .unwrap_or(0);
+        if still > rows.len() {
+            eprintln!(
+                "devices: file still holds {still} line(s): not writable by this uid; fix ownership, then restart to compact"
+            );
         }
     }
 
@@ -151,14 +197,48 @@ impl Devices {
                 buf.push('\n');
             }
         }
-        if std::fs::write(&tmp, buf).is_ok() {
-            let _ = std::fs::remove_file(&self.path);
-            if let Err(e) = std::fs::rename(&tmp, &self.path) {
-                eprintln!("devices: rename failed: {e}");
+        if std::fs::write(&tmp, &buf).is_ok() {
+            // Plain truncate-and-write, not remove-then-rename: a stale
+            // `devices.jsonl.tmp` left by an earlier crash is owned by another
+            // uid, and `write` would then fail — silently, once — while every
+            // later `append` kept adding to the file this rewrite was meant to
+            // clean. Truncating in place also keeps the inode, so a bind mount
+            // or an open handle keeps pointing at the same file.
+            // Through a symlink, if `devices.jsonl` happens to be one (an
+            // operator pointing it at another volume) — truncating would
+            // otherwise replace the link with a regular file.
+            let target = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+            match OpenOptions::new().create(true).write(true).truncate(true).open(&target) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(buf.as_bytes()) {
+                        eprintln!("devices: rewrite failed: {e}");
+                    }
+                }
+                Err(e) => eprintln!("devices: rewrite open failed: {e}"),
             }
+            let _ = std::fs::remove_file(&tmp);
         } else {
             eprintln!("devices: write failed for {}", tmp.display());
         }
+    }
+
+    /// Additive import from a backup: rows whose id already exists are skipped,
+    /// never overwritten. Returns (added, skipped).
+    pub fn merge(&self, incoming: Vec<Device>) -> (usize, usize) {
+        let mut rows = self.rows.lock().expect("devices lock");
+        let (mut added, mut skipped) = (0, 0);
+        for d in incoming {
+            if d.id.trim().is_empty() || rows.iter().any(|x| x.id == d.id) {
+                skipped += 1;
+                continue;
+            }
+            rows.push(d);
+            added += 1;
+        }
+        if added > 0 {
+            self.save(&rows);
+        }
+        (added, skipped)
     }
 
     /// Appends one line so concurrent readers never see a half-written file.
@@ -201,6 +281,12 @@ impl Devices {
         if let Some(idx) = rows.iter().position(|d| d.topic == sub.endpoint) {
             rows[idx].name = Device::push_name(&sub.ua);
             rows[idx].platform = Device::push_platform(&sub.ua);
+            // The subscription is re-registered on every start (and on every
+            // re-subscribe), and it is the only place the browser's encryption
+            // keys are known — so they are copied in here. Without this the row
+            // restores as a channel that can never deliver.
+            rows[idx].p256dh = sub.p256dh.clone();
+            rows[idx].auth = sub.auth.clone();
             // A fresh subscription means the device is back in service.
             rows[idx].revoked = false;
             rows[idx].last_error.clear();
@@ -216,6 +302,8 @@ impl Devices {
             topic: sub.endpoint.clone(),
             kind: "push".to_string(),
             platform: Device::push_platform(&sub.ua),
+            p256dh: sub.p256dh.clone(),
+            auth: sub.auth.clone(),
             created_at: if sub.created_at == 0 {
                 now()
             } else {
@@ -350,6 +438,89 @@ mod tests {
         assert_ne!(a.topic, b.topic);
         assert!(a.topic.starts_with("wg-pixel-9-"));
         assert_eq!(d.active().len(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Production reached 38 lines for 3 devices because both `add` and the
+    /// push upsert appended without ever collapsing. Reads stayed correct, but
+    /// each save snapshotted the duplicates back, so the file only grew. The
+    /// first open after the fix has to clean it up, not just ignore it.
+    #[test]
+    fn open_collapses_a_file_that_grew_duplicate_lines() {
+        let path = temp();
+        let dev = {
+            let d = Devices::open(&path);
+            d.add("Pixel", "amy", "wg")
+        };
+        // What the old append path left behind: the same row, over and over,
+        // with the last line winning.
+        let line = serde_json::to_string(&dev).expect("serialize");
+        let mut grown = String::new();
+        for _ in 0..9 {
+            grown.push_str(&line);
+            grown.push('\n');
+        }
+        std::fs::write(&path, grown).expect("seed");
+
+        let d = Devices::open(&path);
+        assert_eq!(d.all().len(), 1, "one device, however many lines");
+        let on_disk = std::fs::read_to_string(&path).expect("read back");
+        assert_eq!(on_disk.lines().count(), 1, "the file is rewritten clean: {on_disk}");
+
+        // And a clean file is left alone: no rewrite on every start.
+        let d = Devices::open(&path);
+        assert_eq!(d.all().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A restored push row is only usable if it carries the browser's half of
+    /// the encryption, which `upsert_push` learns from the subscription.
+    #[test]
+    fn upsert_push_keeps_the_encryption_keys_on_the_row() {
+        let path = temp();
+        let sub = crate::push::Subscription {
+            endpoint: "https://push.example/abc".to_string(),
+            p256dh: "BAnQ".to_string(),
+            auth: "Zm9v".to_string(),
+            ua: "Mozilla/5.0 (iPhone)".to_string(),
+            created_at: 0,
+        };
+        let dev = {
+            let d = Devices::open(&path);
+            d.upsert_push(&sub)
+        };
+        assert_eq!(dev.p256dh, "BAnQ");
+        assert_eq!(dev.auth, "Zm9v");
+        // Re-registering the same endpoint must not blank them out.
+        let again = Devices::open(&path).upsert_push(&sub);
+        assert_eq!(again.p256dh, "BAnQ");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The first fix for the duplicate lines rewrote via `remove` + `rename`,
+    /// and a stale `.jsonl.tmp` owned by another uid made the write fail — so
+    /// the file kept its 38 lines while `open` reported 3 devices. A rewrite
+    /// that cannot run must not be silent.
+    #[test]
+    fn a_rewrite_survives_a_tmp_file_it_cannot_touch() {
+        let path = temp();
+        let dev = {
+            let d = Devices::open(&path);
+            d.add("Pixel", "amy", "wg")
+        };
+        let line = serde_json::to_string(&dev).expect("serialize");
+        std::fs::write(&path, format!("{line}\n{line}\n{line}\n")).expect("seed");
+
+        let d = Devices::open(&path);
+        assert_eq!(d.all().len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read").lines().count(),
+            1,
+            "the rewrite happened in place"
+        );
+        // A second open finds a clean file and rewrites nothing.
+        let d = Devices::open(&path);
+        assert_eq!(d.all().len(), 1);
         let _ = std::fs::remove_file(&path);
     }
 

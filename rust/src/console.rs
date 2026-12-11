@@ -129,7 +129,7 @@ pub(crate) fn console_ok(st: &AppState, headers: &HeaderMap) -> bool {
     if basic_ok(st, headers) {
         return true;
     }
-    cookie(headers, SESSION_COOKIE).is_some_and(|v| session_valid(&st.cfg.approve_secret, &user, &v))
+    cookie(headers, SESSION_COOKIE).is_some_and(|v| session_valid(&st.session_secret(), &user, &v))
 }
 
 /// True while nobody has claimed the console yet: a fresh install, or after a
@@ -157,7 +157,7 @@ fn set_session_cookie(st: &AppState) -> String {
     format!(
         "{SESSION_COOKIE}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{}",
         session_mint_at(
-            &st.cfg.approve_secret,
+            &st.session_secret(),
             &st.admin_creds().0,
             now() + session_ttl(st)
         ),
@@ -987,11 +987,15 @@ pub(crate) async fn setup_save(
 
     // A placeholder secret is worse than a fresh random one: it is in every
     // copy of the README.
-    let approve_secret = if st.cfg.approve_secret.is_empty() || st.cfg.approve_secret == "change-me-too" {
-        random_secret()
-    } else {
-        st.cfg.approve_secret.clone()
-    };
+    // A rotation done from the console must survive a wizard re-run, so the
+    // live value wins over whatever the environment still says.
+    // A wizard run on a box that only had the placeholder mints a real
+    // secret; otherwise the live one carries over untouched.
+    let mut live_approve = st.approve_secret();
+    if live_approve.is_empty() || live_approve == "change-me-too" {
+        live_approve = random_secret();
+        st.set_approve_secret(&live_approve);
+    }
 
     // The console account is claimed separately (/ui/init); a re-run of this
     // wizard must carry it over instead of truncating the file.
@@ -1033,7 +1037,9 @@ pub(crate) async fn setup_save(
         "ui_user": keep_ui_user,
         "ui_pass": keep_ui_pass,
         "public_base": public_base,
-        "approve_secret": approve_secret,
+        "approve_secret": live_approve,
+        "session_secret": st.session_secret_if_minted(),
+        "gate_token": st.gate_token(),
         "written_at": now(),
     });
 
@@ -1571,4 +1577,131 @@ mod tests {
         assert_eq!(from_hex(&to_hex(&bytes)).unwrap(), bytes);
         assert!(from_hex("abc").is_none());
     }
+}
+
+/// Same body shape as restore: JSON, so a form post can never fire it.
+#[derive(Deserialize)]
+pub(crate) struct RotateForm {
+    #[serde(default)]
+    what: String,
+    #[serde(default)]
+    confirm: String,
+}
+
+/// JSON error shaped like every other console/AJAX endpoint: `{"error": ...}`.
+fn ui_err(code: StatusCode, msg: impl Into<String>) -> Response {
+    (
+        code,
+        [("content-type", "application/json; charset=utf-8")],
+        json!({ "error": msg.into() }).to_string(),
+    )
+        .into_response()
+}
+
+/// `/ui/rotate` — replace the approval signing secret or the shared bearer
+/// token. Both are "the string that has been sitting in a config file since
+/// install day", so the point is not cryptographic (both are already strong)
+/// but blast-radius control: the page says what breaks before it breaks.
+///
+/// What actually breaks:
+///   * approve_secret: every outstanding `/approve` link (15 min window) now
+///     answers 410, and — on the first rotation of a deployment that never set
+///     GATE_SESSION_SECRET — the console session is re-signed with a fresh
+///     secret, so the operator has to log in again. Later rotations keep the
+///     same session secret and do not log anyone out.
+///   * gate_token: agents holding the old token get 401 on their next call.
+pub(crate) async fn rotate_submit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let f: RotateForm = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return ui_err(StatusCode::BAD_REQUEST, format!("请求格式不对：{e}")),
+    };
+    if needs_console(&st) {
+        return redirect_to("/ui/init");
+    }
+    if !console_ok(&st, &headers) {
+        return login_redirect(&headers, "/ui/rotate");
+    }
+    match f.what.as_str() {
+        "approve" | "token" => {}
+        other => {
+            return ui_err(
+                StatusCode::BAD_REQUEST,
+                format!("要轮换什么？approve 或 token，收到「{other}」"),
+            )
+        }
+    }
+    if f.confirm.trim() != "轮换" {
+        return ui_err(
+            StatusCode::BAD_REQUEST,
+            "确认框里要打「轮换」两个字".to_string(),
+        );
+    }
+
+    let value = st.rotate_secret(&f.what);
+    // The first rotation mints a session secret so that *later* rotations no
+    // longer invalidate the login. That first one does, hence `relogin`.
+    // The new value has to be installed in memory too, or it only takes effect
+    // after a restart — and the second rotation would then log the operator
+    // out again for no reason.
+    let relogin = f.what == "approve" && st.session_inherits_approve();
+    let session_secret = if relogin {
+        let fresh = random_secret();
+        st.mint_session_secret(&fresh);
+        fresh
+    } else {
+        st.session_secret()
+    };
+
+    let mut patch = serde_json::Map::new();
+    let field = if f.what == "token" {
+        "gate_token"
+    } else {
+        "approve_secret"
+    };
+    patch.insert(field.to_string(), json!(value));
+    if f.what == "approve" {
+        patch.insert("session_secret".to_string(), json!(session_secret));
+        patch.insert("retired_approve".to_string(), json!(st.retired_secrets()));
+    }
+
+    let path = st.cfg.setup_path.clone();
+    let written = tokio::task::spawn_blocking(move || persist_merge(&path, Value::Object(patch)))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::Other, e)));
+    if let Err(e) = written {
+        return ui_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("新密钥已经生效，但写 {} 失败：{e}（重启后会退回旧值）", st.cfg.setup_path),
+        );
+    }
+
+    Json(json!({
+        "ok": true,
+        "what": f.what,
+        // The token must be copied into the MCP client config, so it is shown
+        // exactly once here; the approval secret never leaves the server.
+        "value": if f.what == "token" { json!(value) } else { Value::Null },
+        "fingerprint": fingerprint(&value),
+        "relogin": relogin,
+        "note": if relogin {
+            "旧的审批链接已作废；这次轮换同时换掉了会话签名密钥，请重新登录一次。"
+        } else if f.what == "token" {
+            "旧 bearer token 立即失效，把新值填进 MCP 客户端配置。"
+        } else {
+            "旧的审批链接立即作废，新的审批链接用新密钥签发。"
+        },
+    }))
+    .into_response()
+}
+
+/// Short, non-reversible label so the operator can tell two secrets apart in a
+/// screenshot without exposing either.
+fn fingerprint(secret: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(secret.as_bytes());
+    to_hex(&h.finalize())[..12].to_string()
 }

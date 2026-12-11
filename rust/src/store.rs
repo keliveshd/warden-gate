@@ -86,6 +86,50 @@ impl Store {
         r
     }
 
+    /// Additive import from a backup: ids that already exist are skipped, so a
+    /// settled decision is never rewritten. Returns (added, skipped).
+    pub fn merge(&self, incoming: Vec<Request>) -> (usize, usize) {
+        self.merge_detailed(incoming).0
+    }
+
+    /// Same as [`Store::merge`] plus the rows it could not store at all, so a
+    /// restore can warn about real losses without crying wolf over replays.
+    ///
+    /// Why rows are counted as skipped at all: an id we already hold is kept as
+    /// it is — a settled decision is never rewritten by a restore, and a
+    /// replayed bundle is a no-op instead of a duplicate. `refused` used to
+    /// collect those duplicate ids too, which made a clean 70-row restore print
+    /// 68 "refused" lines that were really "already here". It now only carries
+    /// rows that could not be stored at all (an empty id), so the UI can warn
+    /// without crying wolf.
+    pub fn merge_detailed(&self, incoming: Vec<Request>) -> ((usize, usize), Vec<String>) {
+        let (mut added, mut skipped) = (0, 0);
+        let mut refused = Vec::new();
+        // `append` rewrites the whole file from `rows`, so the guard has to be
+        // held across the loop or a concurrent add would be rolled back.
+        let mut rows = self.rows.lock().expect("store lock");
+        for r in incoming {
+            if r.id.trim().is_empty() {
+                // Nothing to key it on: it cannot be stored, and it cannot be
+                // found again either, so the operator deserves to see it.
+                refused.push(r.id);
+                skipped += 1;
+                continue;
+            }
+            if rows.iter().any(|x| x.id == r.id) {
+                // Already ours — a replay, not a loss. Grumble, do not warn.
+                skipped += 1;
+                continue;
+            }
+            self.append(&r);
+            rows.push(r);
+            added += 1;
+        }
+        refused.sort();
+        refused.dedup();
+        ((added, skipped), refused)
+    }
+
     pub fn get(&self, id: &str) -> Option<Request> {
         self.rows
             .lock()
@@ -199,6 +243,23 @@ mod tests {
         assert_eq!(done.status, "used");
         assert_eq!(store.get("a2").expect("row").status, "used");
         assert!(store.pending().is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn merge_names_the_rows_it_refused() {
+        let path = tmp();
+        let store = Store::open(&path);
+        store.add(req("live", "term"));
+        let ((added, skipped), refused) =
+            store.merge_detailed(vec![req("live", "dup"), req("fresh", "new")]);
+        assert_eq!((added, skipped), (1, 1));
+        // A row we already hold is a replay, not a refusal — no warning for it.
+        assert!(refused.is_empty(), "{refused:?}");
+        // A row with no id cannot be keyed, so it is the one that gets named.
+        let ((added, skipped), refused) = store.merge_detailed(vec![req("  ", "noid")]);
+        assert_eq!((added, skipped), (0, 1));
+        assert_eq!(refused, vec!["  ".to_string()]);
         std::fs::remove_file(&path).ok();
     }
 

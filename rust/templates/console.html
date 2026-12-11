@@ -46,6 +46,59 @@
     <div class="acts" style="margin-top:var(--s3)" id="pushacts"></div>
   </div>
 </details>
+<details class="adv" id="backupwrap">
+  <summary>备份与恢复</summary>
+  <div class="pushbox">
+    <p class="dim" style="margin:0 0 var(--s3);font-size:12.5px">
+      导出内容：设备、审批记录、推送订阅，加上配置里的非密字段（host、账号、org、集合、模式）。
+      口令、user key、client secret、APPROVE_SECRET、控制台口令<b>不在包里</b> —— 它们在 <kbd>.env</kbd>，请另外保管。
+      恢复只增不改：同 id 的行一律跳过，已定的审批不会被改写。
+    </p>
+    <div class="acts">
+      <a class="btn ghost" href="/ui/backup">下载备份</a>
+      <label class="btn ghost" for="bkfile">选择备份文件…</label>
+      <input id="bkfile" type="file" accept="application/json,.json" hidden>
+      <input id="bkword" type="text" placeholder="打「恢复」" autocomplete="off"
+             style="max-width:8.5em;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg2);color:inherit">
+      <button class="btn" type="button" id="bkgo" disabled>恢复</button>
+    </div>
+    <p class="dim" id="bkmsg" style="margin:var(--s2) 0 0;font-size:12.5px"></p>
+    <hr style="border:0;border-top:1px solid var(--line);margin:var(--s3) 0">
+    <p class="dim" style="margin:0 0 var(--s3);font-size:12.5px">
+      审计 CSV：每条审批一行（时间、条目、集合、agent、谁批的、结果、是否用过）。
+      给外部看审计时用它，<b>不要</b>把备份包发出去 —— 那个含设备令牌与推送端点。
+    </p>
+    <div class="acts">
+      <a class="btn ghost" href="/ui/audit.csv">下载审计 CSV</a>
+    </div>
+  </div>
+</details>
+<details class="adv" id="rotatewrap">
+  <summary>密钥轮换</summary>
+  <div class="pushbox">
+    <p class="dim" style="margin:0 0 var(--s3);font-size:12.5px">
+      两把长期密钥：<b>审批密钥</b>签名 <code>/approve</code> 链接，<b>bearer token</b> 给 <code>/mcp</code> 用。
+      轮换换掉的是"从装机那天起就没动过的那串字符"，不是修漏洞 —— 代价是手上有旧值的东西立刻失效。
+    </p>
+    <div class="acts">
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px">
+        <input type="radio" name="rtwhat" value="approve" checked> 审批密钥
+      </label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px">
+        <input type="radio" name="rtwhat" value="token"> bearer token
+      </label>
+      <input id="rtword" type="text" placeholder="打「轮换」" autocomplete="off"
+             style="max-width:8.5em;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg2);color:inherit">
+      <button class="btn" type="button" id="rtgo" disabled>轮换</button>
+    </div>
+    <p class="dim" id="rtnote" style="margin:var(--s2) 0 0;font-size:12.5px">
+      审批密钥：未使用的审批链接全部作废，回 410 并说明原因；<b>第一次</b>轮换还会让当前登录失效一次。
+      bearer token：agent 的下一次调用 401，新值只在轮换成功时显示一次。
+    </p>
+    <p class="dim mono" id="rtmsg" style="margin:var(--s2) 0 0;font-size:12.5px"></p>
+  </div>
+</details>
+
 <section id="recent"><div class="sec-head"><h2>最近</h2></div>
 <table class="tbl"><thead><tr><th>条目</th><th>状态</th><th>来源</th><th class="hide-sm">时间</th></tr></thead>
 <tbody>{% for h in hist %}<tr><td>{{ h.name }}</td><td><kbd>{{ h.status }}</kbd></td><td><small>{{ h.by }}</small></td><td><small>{{ h.at }}</small></td></tr>{% endfor %}</tbody></table></section>

@@ -137,12 +137,161 @@ Leave `proxy_buffering off` in either option so streamed MCP frames are not held
 4. Approve **clone** for another item and confirm `vault_search` now finds it.
 5. Tail the ledger: `tail -f data/requests.jsonl` — ids and names only, no secrets.
 
+## Rotating secrets
+
+Both bearer-style secrets are rotated from the console — no `docker-compose`
+edit, no restart:
+
+1. Log in to `/ui`, open **安全 · 密钥轮换**.
+2. Pick `APPROVE_SECRET`(审批/签名密钥) or bearer token (`GATE_TOKEN`),
+   then type `轮换` and press the button.
+
+What happens:
+
+| | effect |
+|---|---|
+| approval secret | every outstanding `/approve` link signed with the old value now answers **410 密钥已经轮换**; the pending requests themselves stay in the ledger and can be re-issued from `/ui` |
+| bearer token | old value is rejected immediately; the new one is shown **once** in the response and written to `setup.json` — copy it into the MCP client now |
+| console session | the first rotation mints `session_secret`, so that first one logs you out (`relogin:true`). Later rotations keep you signed in. |
+| disk | `setup.json` is rewritten atomically with a `.bak-<epoch>` copy; the last three approval secrets are kept in `retired_approve` so a stale link still gets the honest 410 after a restart |
+
+Guardrails: the endpoint requires a console session, a JSON body (a plain form
+post is refused with 400 so nothing on the network can trigger it by accident),
+`what` ∈ {`approve`, `token`} and the typed word `轮换`. The approval secret is
+never echoed back — the response carries only a `fingerprint`.
+
+If you rotate while agents hold approvals: they will see 410 on those links. Re-open
+them in the console, don't re-send the email/ntfy message.
+
 ## Upgrade / rollback
 
 - Upgrade: `git pull && docker compose up -d --build`.
 - Rollback: `docker compose down && git checkout <tag> && docker compose up -d --build`;
   the ledger volume is forward-compatible (one JSON object per line).
 - Reset the ledger: stop the container, truncate `requests.jsonl`, start again.
+
+## Backup, restore and retention
+
+Everything the gate remembers lives in five files under the data volume:
+
+| file | holds | loses |
+| --- | --- | --- |
+| `setup.json` | wizard output incl. console password hash and (in `key` mode) the vault user key, 0600 | re-run `/setup`; every browser has to re-enrol |
+| `devices.jsonl` | bound devices: ntfy topics, push endpoints, PWA public keys | every phone re-binds by hand |
+| `requests.jsonl` | the approval ledger | the audit trail |
+| `push_subs.jsonl` | Web Push subscriptions | notifications stop silently |
+| `setup.json.bak-*` | the wizard's last one or two writes | nothing important |
+
+`VAPID_PRIVATE_KEY`, `APPROVE_SECRET`, `GATE_TOKEN` and the Bitwarden API key are
+**not** in the volume — they live in `.env`. A backup that only covers `/data`
+is therefore not a full restore, and a backup that also contains `.env` is a
+credential: keep the two apart on purpose.
+
+### What the console can do
+
+`/ui` → **备份与恢复**:
+
+- **下载备份** — one JSON file (`warden-gate-backup/1`): devices, ledger, push
+  subscriptions and the *non-secret* half of the configuration. It never
+  contains a password, the user key, the client secret, `APPROVE_SECRET`, the
+  gate token or the console password. The panel says so, and `flows.sh`
+  asserts it by grepping those names out of the response.
+- **恢复** — pick that file, type `恢复`, submit. Import is additive by id:
+  rows that already exist are skipped, never overwritten, so a restore cannot
+  silently re-point a live device or rewrite a settled decision. The report
+  prints `added / skipped` per section.
+
+A restore into a **fresh** volume is the case that matters: it brings back the
+device rows and the ledger, and every phone that was already bound keeps
+working because `vapid.json`/`VAPID_*` in `.env` is unchanged. Restoring into a
+volume that already has rows is safe but mostly a no-op.
+
+### Scheduled snapshots
+
+`scripts/backup-data.sh` tars the data directory and prunes two families
+separately, because the usual failure is a backups directory full of 350 MB
+source tarballs and no state snapshot at all:
+
+```bash
+DATADIR=/vol1/1000/docker/warden-gate/data \
+BACKUPDIR=/vol1/1000/docker/warden-gate/backups \
+KEEP=14 KEEP_SRC=3 ./scripts/backup-data.sh
+```
+
+Run it from a NAS task scheduler or cron. It keeps the newest `KEEP` state
+snapshots and `KEEP_SRC` source snapshots, prints what it pruned, and exits
+non-zero if tar produced nothing.
+
+### Restore drill — the one that has to be run, not read
+
+The point of a drill is the *count* afterwards, so the steps end in a number you
+can compare, not in "it started fine". Run it on the NAS, keep the container
+alive for inspection, and delete it when done.
+
+```bash
+# 0) what production has right now — this is the number you will compare against
+docker exec warden-gate sh -c 'wc -l /data/devices.jsonl /data/requests.jsonl /data/push_subs.jsonl'
+
+# 1) take the console export (devices + ledger + push subs + non-secret config)
+curl -s -b "wg_session=<your cookie>" http://127.0.0.1:3201/ui/backup > /tmp/bk.json
+python3 -c 'import json;d=json.load(open("/tmp/bk.json"));
+print(len(d["devices"]), len(d["requests"]), len(d["push_subs"]))'
+
+# 2) an empty box, same image, its own volume and port
+mkdir -p /tmp/drill && chmod 777 /tmp/drill
+docker run -d --name drill --user 1000:1001 -p 127.0.0.1:13901:3201 \
+  -e GATE_INTERNAL_PORT=3201 -e SETUP_FILE=/tmp/drill/setup.json \
+  -v /tmp/drill:/data warden-gate:local
+
+# 3) claim the console on the throwaway box, then restore through the UI
+#    http://127.0.0.1:13901/ui → 备份与恢复 → 选择备份文件… → 打「恢复」
+#    (or: POST /ui/backup/import {"confirm":"恢复","data":<bk.json>})
+
+# 4) compare — all three numbers must match step 0
+docker exec drill sh -c 'wc -l /data/devices.jsonl /data/requests.jsonl /data/push_subs.jsonl'
+
+docker rm -f drill && rm -rf /tmp/drill
+```
+
+**What counts as a pass**, in this order — a drill that stops at "the page said
+已导入" has proved nothing:
+
+1. The three line counts in step 4 equal step 0. Devices and ledger are the two
+   that matter; `push_subs` is 0 on a box that never subscribed.
+   **One exception, and it bit the first drill:** a ledger row the live box has
+   already dropped from memory (an unparseable line — written by a newer build,
+   or caught mid-append) cannot come back, because the next append rewrites
+   `requests.jsonl` from memory. The import reports those ids in
+   `report.refused` and the console prints "另有 N 条记录这台机器已经不认". A
+   non-empty `refused` means the archive holds history the gate cannot re-own —
+   keep the file, that is where that history now lives.
+2. A second restore of the same file reports `added 0` for every section and an
+   empty `refused` — the merge is by id, so a replayed bundle is a no-op, not a
+   duplicate and not a refusal. A duplicate id only ever means "already here".
+3. A bound phone still receives a push **only if** `VAPID_*` moved with the data
+   (it lives in `.env`, not in `/data`) — and it needs the device row's
+   `p256dh`/`auth`, which is why those two fields are in the backup while the
+   signing key is not. Restoring a volume under a new `VAPID_PRIVATE_KEY`
+   silently kills every existing subscription.
+4. The bundle contains none of `bw_password`, `user_key_b64`,
+   `bw_client_secret`, `ui_pass`, `approve_secret`, `gate_token`.
+
+Restoring into the **live** volume is safe but mostly a no-op: rows that already
+exist are skipped, never overwritten, so a restore can't re-point a live device
+or rewrite a settled decision.
+
+Audit export (`/ui/audit.csv`) is the sibling of this: the CSV is what you hand
+to someone else, the bundle is what you keep. Do not send the bundle out — it
+carries device tokens and push endpoints.
+
+Restore drill (quick version, for a throwaway container — it takes a minute):
+
+```bash
+docker run -d --name drill --user 1000:1001 -p 13901:3201 \
+  -v /tmp/drill:/data -e SETUP_FILE=/data/setup.json \
+  -e GATE_INTERNAL_PORT=3201 warden-gate:local
+# log in, then /ui → 备份与恢复 → pick the archive → 打「恢复」
+```
 
 ## Publishing your own image
 

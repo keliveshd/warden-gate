@@ -84,7 +84,102 @@
     if (history.replaceState) history.replaceState(null, '', location.pathname);
   }
 
-  // First visit: open the push panel so "开启推送" is one tap away.
+  // Backup panel: download is a plain link; restore posts the file back with
+  // the typed word and reports how many rows were added versus skipped.
+  const bkFile = document.getElementById('bkfile');
+  const bkWord = document.getElementById('bkword');
+  const bkGo = document.getElementById('bkgo');
+  const bkMsg = document.getElementById('bkmsg');
+  if (bkFile && bkWord && bkGo && bkMsg) {
+    let bundle = null;
+    const sync = () => {
+      bkGo.disabled = !(bundle && bkWord.value.trim() === '恢复');
+    };
+    bkFile.addEventListener('change', async () => {
+      bundle = null;
+      bkMsg.textContent = '';
+      const f = bkFile.files && bkFile.files[0];
+      if (!f) {
+        sync();
+        return;
+      }
+      try {
+        bundle = JSON.parse(await f.text());
+        bkMsg.textContent =
+          '读到 ' + f.name + '（' + Math.round(f.size / 1024) + ' KB），确认后才写入。';
+      } catch (e) {
+        bkMsg.textContent = '这不是备份 JSON：' + e.message;
+      }
+      sync();
+    });
+    bkWord.addEventListener('input', sync);
+    bkGo.addEventListener('click', async () => {
+      if (!bundle) return;
+      bkGo.disabled = true;
+      bkMsg.textContent = '导入中…';
+      try {
+        const r = await fetch('/ui/backup/import', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ confirm: bkWord.value.trim(), data: bundle }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+        const p = j.report || {};
+        const row = (k) => (p[k] ? '+' + p[k].added + ' / 跳过 ' + p[k].skipped : '0');
+        const kept = (j.report && j.report.refused) || [];
+        bkMsg.textContent =
+          '已导入：设备 ' + row('devices') + ' 台，审批记录 ' + row('requests') + ' 条，推送订阅 ' + row('push_subs') + ' 条。' +
+          (kept.length
+            ? '另有 ' + kept.length + ' 条记录这台机器已经不认（旧版本写入或写坏的行），无法带回；完整历史留在备份文件里。'
+            : '');
+        bkWord.value = '';
+        bundle = null;
+        bkFile.value = '';
+      } catch (e) {
+        bkMsg.textContent = '失败：' + e.message;
+      }
+      sync();
+    });
+  }
+
+  // Rotation panel: same confirm-word pattern as restore, and the token is
+// shown once — copy it into the MCP client before leaving the page.
+(() => {
+  const wrap = document.getElementById('rotatewrap');
+  if (!wrap) return;
+  const word = document.getElementById('rtword');
+  const go = document.getElementById('rtgo');
+  const msg = document.getElementById('rtmsg');
+  const radios = wrap.querySelectorAll('input[name="rtwhat"]');
+  const sync = () => { go.disabled = word.value.trim() !== '轮换'; };
+  word.addEventListener('input', sync);
+  sync();
+  go.addEventListener('click', async () => {
+    const what = [...radios].find(r => r.checked)?.value || 'approve';
+    go.disabled = true;
+    msg.textContent = '轮换中…';
+    try {
+      const r = await fetch('/ui/rotate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ what, confirm: word.value.trim() }),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      word.value = '';
+      sync();
+      msg.textContent = j.note + ' 指纹 ' + j.fingerprint +
+        (j.value ? '\n新 token：' + j.value : '') +
+        (j.relogin ? '\n正在退出登录…' : '');
+      if (j.relogin) setTimeout(() => location.href = '/ui/lock', 1500);
+    } catch (e) {
+      msg.textContent = '没轮换成功：' + e.message;
+    }
+  });
+})();
+
+// First visit: open the push panel so "开启推送" is one tap away.
   try {
     const pw = document.getElementById('pushwrap');
     if (pw) {

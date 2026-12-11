@@ -1,5 +1,7 @@
 //! warden-gate: single-binary MCP gate for Vaultwarden.
 
+mod audit;
+mod backup;
 mod bw;
 mod console;
 mod crypto;
@@ -117,6 +119,11 @@ pub struct Config {
     pub ui_user: String,
     pub ui_pass: String,
     pub approve_secret: String,
+    /// Signs console session cookies. Empty means "derive from
+    /// `approve_secret`", which is what pre-rotation installs have; a rotation
+    /// mints one so later rotations stop logging the operator out.
+    pub session_secret: String,
+    pub retired_approve: Vec<String>,
     pub public_base: String,
     pub client_id: String,
     pub client_secret: String,
@@ -217,6 +224,12 @@ struct SetupFile {
     public_base: String,
     #[serde(default)]
     approve_secret: String,
+    #[serde(default)]
+    session_secret: String,
+    /// Present once `/ui/rotate` has minted one; empty means "no bearer
+    /// enforcement" (the edge owns auth), which is the default.
+    #[serde(default)]
+    gate_token: String,
     /// Set by `/ui/reset`: forget the console account even when the
     /// environment still supplies `UI_USER`/`UI_PASS`.
     #[serde(default)]
@@ -224,6 +237,12 @@ struct SetupFile {
     /// Set by `/ui/reset`: forget the vault wiring and go back to `/setup`.
     #[serde(default)]
     vault_reset: bool,
+    /// Signatures produced with a secret that has since been rotated away.
+    /// Without this, a restart would turn "your link is stale, rotate again"
+    /// back into a plain "invalid link" — the 410 would be a lie after any
+    /// container bounce, which is exactly when operators go looking.
+    #[serde(default)]
+    retired_approve: Vec<String>,
 }
 
 /// `GATE_LOGIN_PROBE` wins (`host:port` or a URL); otherwise the OIDC issuer
@@ -295,7 +314,13 @@ impl Config {
         !vault_ok
             || self.org_id.trim().is_empty()
             || self.collections.is_empty()
-            || self.approve_secret == "change-me-too"
+            || (self.session_secret.is_empty()
+                && self.approve_secret == "change-me-too")
+            // The placeholder only blocks when nothing was ever minted: a box
+            // that rotated (or whose wizard run minted a secret) is configured,
+            // even though the env still carries the default. Without this, the
+            // first rotation reopened /setup and blanked ui_pass on every
+            // deployment that authenticates at the edge.
     }
 
     fn with_setup_file(mut self) -> Self {
@@ -354,6 +379,11 @@ impl Config {
         take(&mut self.ui_pass, &f.ui_pass);
         take(&mut self.public_base, &f.public_base);
         take(&mut self.approve_secret, &f.approve_secret);
+        take(&mut self.session_secret, &f.session_secret);
+        if !f.retired_approve.is_empty() {
+            self.retired_approve = f.retired_approve;
+        }
+        take(&mut self.gate_token, &f.gate_token);
         if f.console_reset {
             self.ui_user.clear();
             self.ui_pass.clear();
@@ -398,6 +428,8 @@ impl Config {
             // on first use instead of shipping a password everyone knows.
             ui_pass: env("UI_PASS", ""),
             approve_secret: env("APPROVE_SECRET", "change-me-too"),
+            session_secret: env("GATE_SESSION_SECRET", ""),
+            retired_approve: Vec::new(),
             public_base: env("PUBLIC_BASE", "http://localhost:3200"),
             once_ttl: env("ONCE_TTL_SECONDS", "600").parse().unwrap_or(600),
             request_ttl: env("REQUEST_TTL_SECONDS", "3600").parse().unwrap_or(3600),
@@ -441,6 +473,20 @@ impl Config {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct Secrets {
+    pub approve: String,
+    pub token: String,
+    /// True once `/ui/rotate` replaced the approve secret; from then on the
+    /// in-memory value wins over anything on disk.
+    pub rotated: bool,
+    /// Empty until a rotation mints one (see `session_secret`).
+    pub session: String,
+    /// Newest first, at most three. Only used to tell "forged" from "signed
+    /// with a secret we rotated away".
+    pub retired: Vec<String>,
+}
+
 pub struct AppState {
     pub cfg: Config,
     pub client: Mutex<Client>,
@@ -463,10 +509,110 @@ pub struct AppState {
     /// reported by /healthz so operators can tell "not merged upstream" from
     /// "merged but misconfigured".
     pub caps: Mutex<Vec<String>>,
+    /// Live copies of the two bearer-style secrets. They are read from
+    /// `cfg` at boot and can be replaced at runtime by `/ui/rotate`; retired
+    /// approval secrets are kept so an old link can answer 410 instead of a
+    /// bare 403.
+    pub secrets: Mutex<Secrets>,
     user_id: Mutex<String>,
 }
 
 impl AppState {
+    fn secrets_guard(&self) -> std::sync::MutexGuard<'_, Secrets> {
+        self.secrets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Current approval/link signing secret (may differ from `cfg` after a
+    /// rotation).
+    ///
+    /// When nothing was rotated yet it is re-read from the live config, which
+    /// `main` swaps for the merged `setup.json` *after* `/healthz` already
+    /// answers — so a box seeded with a file must sign links with what the
+    /// file says, not with the env default captured at boot.
+    pub fn approve_secret(&self) -> String {
+        let cfg = self.cfg.approve_secret.clone();
+        let mut s = self.secrets_guard();
+        if !s.rotated && cfg != s.approve {
+            s.approve = cfg.clone();
+            return cfg;
+        }
+        s.approve.clone()
+    }
+
+    /// Current shared bearer token; empty means "no token enforcement".
+    pub fn gate_token(&self) -> String {
+        self.secrets_guard().token.clone()
+    }
+
+    /// Secret that signs console session cookies, read live: the first
+    /// rotation mints one, and every session issued after it must use it
+    /// without waiting for a restart.
+    pub fn session_secret(&self) -> String {
+        let live = self.secrets_guard().session.clone();
+        if live.is_empty() {
+            self.approve_secret()
+        } else {
+            live
+        }
+    }
+
+    /// The minted session secret, or empty when sessions still ride on the
+    /// approval secret. Used by writers that must not bake in the fallback.
+    pub fn session_secret_if_minted(&self) -> String {
+        self.secrets_guard().session.clone()
+    }
+
+    /// True while sessions are still signed with the approval secret.
+    pub fn session_inherits_approve(&self) -> bool {
+        self.secrets_guard().session.is_empty()
+    }
+
+    /// Mint the session secret once, on the first rotation. Returns true when
+    /// this call is the one that set it.
+    pub fn mint_session_secret(&self, value: &str) -> bool {
+        let mut s = self.secrets_guard();
+        if s.session.is_empty() {
+            s.session = value.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Retired approval secrets, newest first, capped at three.
+    pub fn retired_secrets(&self) -> Vec<String> {
+        self.secrets_guard().retired.clone()
+    }
+
+    /// Install the live approve secret (used when the plaintext wizard mints
+    /// one because the box only had the placeholder).
+    pub fn set_approve_secret(&self, value: &str) {
+        let mut s = self.secrets_guard();
+        s.approve = value.to_string();
+        s.rotated = true;
+    }
+
+    /// Replace one secret. Returns the new value; the caller persists it.
+    pub fn rotate_secret(&self, what: &str) -> String {
+        let fresh = if what == "token" {
+            devices::rand_hex(24)
+        } else {
+            devices::rand_hex(32)
+        };
+        let mut s = self.secrets_guard();
+        if what == "token" {
+            s.token = fresh.clone();
+        } else {
+            s.rotated = true;
+            let old = std::mem::replace(&mut s.approve, fresh.clone());
+            if !old.is_empty() {
+                s.retired.insert(0, old);
+                s.retired.truncate(3);
+            }
+        }
+        fresh
+    }
+
     fn new(cfg: Config) -> Self {
         let setup_token = if cfg.needs_setup() {
             use rand::RngCore;
@@ -545,6 +691,13 @@ impl AppState {
         let ntfy_channel = cfg.ntfy.clone();
         let devices = std::sync::Arc::new(devices::Devices::open(&cfg.devices_path));
         let unlocker = unlock::Unlocker::new(cfg.unlock_minutes);
+        let secrets = Secrets {
+            approve: cfg.approve_secret.clone(),
+            token: cfg.gate_token.clone(),
+            rotated: false,
+            session: cfg.session_secret.clone(),
+            retired: cfg.retired_approve.iter().rev().cloned().take(3).collect(),
+        };
         Self {
             cfg,
             client: Mutex::new(client),
@@ -558,6 +711,7 @@ impl AppState {
             unlock: unlocker,
             admin: Mutex::new(None),
             caps: Mutex::new(Vec::new()),
+            secrets: Mutex::new(secrets),
             user_id: Mutex::new(String::new()),
         }
     }
@@ -988,21 +1142,50 @@ fn sign_for(st: &AppState, id: &str, mode: &str, dev: &str) -> String {
     } else {
         format!("{id}|{mode}|{exp}|{dev}")
     };
-    let sig = hmac_hex(&st.cfg.approve_secret, &msg);
+    let sig = hmac_hex(&st.approve_secret(), &msg);
     format!("exp={exp}&sig={sig}")
 }
 
-fn verify(st: &AppState, id: &str, mode: &str, exp: u64, sig: &str, dev: &str) -> bool {
+/// Why a signature check failed matters: "signed with a secret we rotated
+/// away" is a 410 with an explanation, everything else is a plain 403.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Sig {
+    Ok,
+    Rotated,
+    Bad,
+}
+
+fn verify(st: &AppState, id: &str, mode: &str, exp: u64, sig: &str, dev: &str) -> Sig {
     if exp < now() {
-        return false;
+        return Sig::Bad;
     }
     let mut candidates = vec![format!("{id}|{mode}|{exp}")];
     if !dev.is_empty() {
         candidates.insert(0, format!("{id}|{mode}|{exp}|{dev}"));
     }
-    candidates
-        .iter()
-        .any(|msg| ct_eq(&hmac_hex(&st.cfg.approve_secret, msg), sig))
+    let matches = |secret: &str| {
+        candidates
+            .iter()
+            .any(|msg| ct_eq(&hmac_hex(secret, msg), sig))
+    };
+    // Read the live secret through the accessor: it follows `cfg` until the
+    // first rotation, and `cfg` is swapped for the merged setup.json after
+    // the process is already serving.
+    let live = st.approve_secret();
+    let retired = st.retired_secrets();
+    let mut order: Vec<String> = std::iter::once(live.clone())
+        .chain(retired.iter().cloned())
+        .collect();
+    // Shortest first: a retired secret may itself be reused as the live one
+    // after a re-seed, and a link signed with the *other* value of the same
+    // bytes would then be reported as "rotated" instead of "ok".
+    order.sort_by_key(|s| s.len());
+    for (i, cand) in order.iter().enumerate() {
+        if matches(cand) {
+            return if i == 0 || cand == &live { Sig::Ok } else { Sig::Rotated };
+        }
+    }
+    Sig::Bad
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -1273,7 +1456,7 @@ fn healthz_json(st: &AppState, include_token: bool) -> Json<Value> {
             "error": st.auth_error,
             "note": "an identity provider is configured but could not be prepared; /mcp answers 503",
         }),
-        None if !st.cfg.gate_token.is_empty() => json!({
+        None if !st.gate_token().is_empty() => json!({
             "mode": "token",
             "token_url": "/token",
             "note": "shared secret; no identity provider involved",
@@ -1467,10 +1650,11 @@ async fn require_bearer(
             .into_response();
     }
     let Some(oauth) = st.oauth.as_ref() else {
-        if st.cfg.gate_token.is_empty() {
+        let token = st.gate_token();
+        if token.is_empty() {
             return next.run(req).await; // no provider, no secret: the edge owns auth
         }
-        let ok = oauth_shared_ok(&headers, &st.cfg.gate_token);
+        let ok = oauth_shared_ok(&headers, &token);
         if !ok {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -1538,7 +1722,8 @@ async fn token(
             .into_response();
     }
     let Some(oauth) = st.oauth.as_ref() else {
-        if st.cfg.gate_token.is_empty() {
+        let token = st.gate_token();
+        if token.is_empty() {
             return (
                 StatusCode::NOT_IMPLEMENTED,
                 Json(json!({ "error": "no identity provider and no GATE_TOKEN configured" })),
@@ -1548,7 +1733,7 @@ async fn token(
         // Simple mode: the shared secret is the token. Nothing to mint, so the
         // same value comes back every time and agents can cache it forever.
         return Json(json!({
-            "access_token": st.cfg.gate_token,
+            "access_token": token,
             "token_type": "Bearer",
             "expires_in": 0,
             "source": "gate_token",
@@ -1634,14 +1819,43 @@ async fn approve(
         );
         return Html(page).into_response();
     }
-    if !verify(&st, &q.id, &q.mode, q.exp, &q.sig, &q.dev) {
-        return console::notice_page(
-            StatusCode::FORBIDDEN,
-            "warn",
-            "这个链接无效或已过期",
-            "审批链接自带签名，15 分钟内有效，用过一次就废。请在控制台重新发起。",
-            &[("回到审批台", "/ui")],
-        );
+    match verify(&st, &q.id, &q.mode, q.exp, &q.sig, &q.dev) {
+        Sig::Ok => {}
+        Sig::Rotated => {
+            // A retired secret is only retirable if it was ever signing here
+            // *and* the request is still pending: an id that was never real
+            // must not turn into a "your secret rotated" hint for a stranger.
+            let pending = st
+                .store
+                .get(&q.id)
+                .is_some_and(|r| r.status == "pending");
+            if !pending {
+                return console::notice_page(
+                    StatusCode::FORBIDDEN,
+                    "warn",
+                    "这个链接无效或已过期",
+                    "审批链接自带签名，15 分钟内有效，用过一次就废。请在控制台重新发起。",
+                    &[("回到审批台", "/ui")],
+                );
+            }
+            return console::notice_page(
+                StatusCode::GONE,
+                "warn",
+                "这个链接的签发密钥已经轮换",
+                "旧的审批密钥被换掉了，这条链接连同其中的请求一起作废。\
+                 请求本身还在，回控制台用新的密钥重新发起一次即可。",
+                &[("回到审批台", "/ui")],
+            );
+        }
+        Sig::Bad => {
+            return console::notice_page(
+                StatusCode::FORBIDDEN,
+                "warn",
+                "这个链接无效或已过期",
+                "审批链接自带签名，15 分钟内有效，用过一次就废。请在控制台重新发起。",
+                &[("回到审批台", "/ui")],
+            );
+        }
     }
     let source = match st.devices.get(&q.dev) {
         Some(d) if !d.name.is_empty() => format!("ntfy:{}", d.name),
@@ -2310,6 +2524,95 @@ async fn ui_theme_js() -> Response {
         .into_response()
 }
 
+/// Back the gate's own memory up as one file.
+///
+/// Console session required: the file carries device rows (ntfy topics, push
+/// endpoints) and the whole approval ledger, which is operator-only material.
+/// `GET /ui/audit.csv` — one row per approval decision, no secrets.
+///
+/// Deliberately not behind `/ui/backup`: an audit file is what you hand to
+/// someone else, and the state export is what you keep. Same console guard,
+/// different blast radius.
+async fn audit_export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !console::console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui");
+    }
+    let rows = st.store.rows.lock().map(|r| r.clone()).unwrap_or_default();
+    let body = audit::csv(&rows);
+    let disposition = format!("attachment; filename=\"audit-{}.csv\"", now());
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    if let Ok(v) = axum::http::header::HeaderValue::from_str(&disposition) {
+        h.insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    res
+}
+
+async fn backup_export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !console::console_ok(&st, &headers) {
+        return console::login_redirect(&headers, "/ui");
+    }
+    let body = match serde_json::to_vec_pretty(&backup::export(&st)) {
+        Ok(b) => b,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("导出失败：{e}")),
+    };
+    let disposition = format!(
+        "attachment; filename=\"warden-gate-backup-{}.json\"",
+        now()
+    );
+    let mut res = body.into_response();
+    let h = res.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    if let Ok(v) = axum::http::HeaderValue::from_str(&disposition) {
+        h.insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    res
+}
+
+#[derive(Deserialize)]
+struct RestoreBody {
+    /// The operator has to type 恢复 before anything is written.
+    #[serde(default)]
+    confirm: String,
+    data: Value,
+}
+
+async fn backup_import(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !console::console_ok(&st, &headers) {
+        return api_error(StatusCode::UNAUTHORIZED, "先登录控制台");
+    }
+    let b: RestoreBody = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => return api_error(StatusCode::BAD_REQUEST, format!("请求格式不对：{e}")),
+    };
+    if b.confirm.trim() != "恢复" {
+        return api_error(StatusCode::BAD_REQUEST, "确认框里要打「恢复」两个字");
+    }
+    match backup::import(&st, &b.data) {
+        Ok(r) => Json(json!({ "status": "restored", "report": r.to_json() })).into_response(),
+        Err(e) => api_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 /// Component gallery: every class the console uses, on one page. Contributors
 /// change `static/app.css` against this page instead of guessing.
 async fn kit_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -2627,7 +2930,11 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
         .route("/ui/lock", post(lock_submit))
         .route("/ui/devices/restore", post(device_restore))
         .route("/ui/devices/rotate", post(device_rotate))
-        .route("/ui/qr", get(device_qr));
+        .route("/ui/qr", get(device_qr))
+        .route("/ui/backup", get(backup_export))
+        .route("/ui/audit.csv", get(audit_export))
+        .route("/ui/backup/import", post(backup_import))
+        .route("/ui/rotate", post(console::rotate_submit));
     if standalone {
         r = r
             .route("/healthz", get(healthz))
@@ -2741,7 +3048,7 @@ async fn main() {
     let public_addr = SocketAddr::from(([0, 0, 0, 0], st.cfg.port));
     let mode = if st.oauth.is_some() {
         "idp"
-    } else if st.cfg.gate_token.is_empty() {
+    } else if st.gate_token().is_empty() {
         "open (edge must authenticate)"
     } else {
         "shared token"
@@ -3004,6 +3311,8 @@ mod setup_state_tests {
             login_probe: None,
             login_require_internal: false,
             session_hours: 24,
+            session_secret: String::new(),
+            retired_approve: Vec::new(),
         }
     }
 

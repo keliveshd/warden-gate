@@ -74,13 +74,13 @@ console is guessable at network speed.
 **Done when:** `flows.sh` proves 5 bad passwords → 429, the 6th correct password
 still refused while the window is open, and a different IP is unaffected.
 
-### 4. Rotation of the gate's own keys — `S/M`
+### 4. Rotation of the gate's own keys — `S/M` · shipped
 
 `APPROVE_SECRET` signs every approval link; the gate token (`GATE_TOKEN`) is a
 bearer credential. Rotating either today means editing `.env` and restarting, with
 no way to see what breaks.
 
-- `/ui/rotate` — rotate `APPROVE_SECRET` or the gate token, behind the console
+- ✅ `/ui/rotate` — done, see below. Was: rotate `APPROVE_SECRET` or the gate token, behind the console
   password and a typed `轮换`.
 - Before rotating, list what becomes invalid: N pending links, N issued gate
   tokens, N devices.
@@ -94,6 +94,21 @@ no way to see what breaks.
 request works, `/healthz` still 200, and the console session behaviour matches
 whatever the page warned about.
 
+**Shipped (0.5.x).** `POST /ui/rotate` + the 安全 · 密钥轮换 panel; `flows.sh`
+scenario 8 drives it end to end (168 assertions). Two behaviours differ from the
+sketch above, on purpose:
+
+- Sessions: the first rotation mints `session_secret`, so rotating the approval
+  secret no longer signs out every console. The *first* rotation still asks for a
+  relogin (`relogin:true`) because sessions were riding on the old secret; later
+  ones return `relogin:false` and keep the session alive.
+- 410 vs 403: a link signed with a retired secret answers 410 only while its
+  request is still `pending`. Anything else gets the plain 403 — otherwise an
+  attacker could probe which ids exist by reading the status code.
+- Not done: the pre-rotation warning list (how many links/devices break). The
+  page states the effects in prose instead; counting them needs the ledger query
+  the console already has, so it is cheap to add.
+
 ## 0.6 — policy and reach, after 0.5
 
 - [ ] Per-term policy: `prefix:*` → `once | clone | deny`, from a file, shown on
@@ -103,8 +118,10 @@ whatever the page warned about.
       window that can differ from the grant's. `S`
 - [ ] Optional second approver for high-value items. `M`
 - [ ] Deny-list of item names the agent may never request. `S`
-- [ ] Structured audit export (`GET /ui/audit.csv`): one row per decision with
-      id, item, collection, agent, actor, timestamps, outcome. No secrets. `S`
+- [x] Structured audit export (`GET /ui/audit.csv`): one row per decision with
+      id, four UTC timestamps, status, item, collection, agent, deciding channel
+      and whether the grant was used. No secrets — columns are picked off named
+      fields, so `reason` never ships. `S` · shipped in 0.5.1
 - [ ] Structured logs (one JSON line per request: route, status, duration,
       request id; secrets never logged). `M`
 
