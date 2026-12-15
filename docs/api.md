@@ -133,11 +133,16 @@ Exchange an `approved_once` grant for the secret. Single use.
 ```
 
 Any other state returns `{"status": "<state>", "error": "not redeemable"}` with
-`isError: true`.
+`isError: true`. An `approved_once` grant past its `expires_at` is expired and
+answers `{"status": "expired", "message": "the redemption window has closed; call vault_request again"}`.
 
 ### `vault_store`
 
-Create a login directly in the collection (write path, no approval needed).
+Create a login directly in the collection (write path, no approval needed by
+default). When the TTL file sets a positive `store` window, a write is allowed
+only while a human approved a request for that collection within the last N
+seconds; otherwise the call is refused with a `store window:` message and the
+agent has to file a request first.
 
 ```json
 {

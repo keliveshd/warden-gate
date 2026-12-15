@@ -119,9 +119,12 @@ sketch above, on purpose:
       refused — and the approval page only offers the allowed shapes; `deny`
       refuses inside `vault_get`/`vault_request` before a request row exists.
       Denying is never restricted by a rule about approving.
-- [ ] TTL per request type, beyond today's global `ONCE_TTL_SECONDS` /
-      `REQUEST_TTL_SECONDS`: a `vault_store` bypass window and a `vault_redeem`
-      window that can differ from the grant's. `S`
+- [x] TTL per request type: `GATE_TTL_FILE` (default `/data/ttl.txt`),
+      `<request|redeem|store> <seconds>` per line, overrides `REQUEST_TTL_SECONDS`
+      and `ONCE_TTL_SECONDS` per kind and adds the `vault_store` bypass window
+      (`store`; `0`/absent keeps writes open). `vault_redeem` now enforces the
+      grant's `expires_at` — an expired `approved_once` is no longer redeemable.
+      `S` · shipped, see CHANGELOG.
 - [ ] Optional second approver for high-value items. `M`
 - [x] Deny-list of item names the agent may never request. `S` · shipped, see
       CHANGELOG. `GATE_DENY_FILE` (default `/data/deny.txt`), one case-insensitive

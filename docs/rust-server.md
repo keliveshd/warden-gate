@@ -85,6 +85,7 @@ Everything is read from the environment; `.env` is loaded by Compose, not by the
 | `PUBLIC_BASE` | `http://localhost:3200` | used to build links and push payloads |
 | `ONCE_TTL_SECONDS` | `600` | how long an `approved_once` grant stays redeemable |
 | `REQUEST_TTL_SECONDS` | `3600` | how long a pending request lives before `expired` |
+| `GATE_TTL_FILE` | `/data/ttl.txt` | per-kind TTL overrides, `<kind> <seconds>` per line: `request` (pending window), `redeem` (approved_once redemption window), `store` (`vault_store` bypass window; `0`/absent keeps writes open), shown on `/ui`; read at startup |
 | `GATE_DEBUG` | `0` | expose `/debug/sync` and `/debug/delete` on the internal listener |
 
 ### Authentication

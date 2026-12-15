@@ -298,6 +298,10 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
                     "status": "cloned",
                     "message": "already copied into the collection; call vault_get to read it",
                 }))),
+                "expired" => Ok(text(json!({
+                    "status": "expired",
+                    "message": "the redemption window has closed; call vault_request again",
+                }))),
                 other => Ok(text(json!({
                     "status": other,
                     "message": "not redeemable in this state",
@@ -341,6 +345,27 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
                 fields: Vec::new(),
             };
             let (coll, _) = pick_collection(st, args, st.cfg.collections.len() > 1)?;
+            // `store` in the TTL file turns the write path into a window: a
+            // store is allowed only while a human approved a request for this
+            // collection within the last N seconds. Absent/0 keeps writes open.
+            let window = st.cfg.ttl.store_window();
+            if window > 0 {
+                let default_id = st
+                    .cfg
+                    .default_coll()
+                    .map(|c| c.id.clone())
+                    .unwrap_or_default();
+                let fresh = {
+                    let rows = st.store.rows.lock().expect("rows lock");
+                    store_window_allows(&rows, &coll.id, &default_id, now(), window)
+                };
+                if !fresh {
+                    return Err(format!(
+                        "store window: collection {:?} has no human approval in the last {window}s — call vault_request first (vault_store writes only inside that window)",
+                        coll.label
+                    ));
+                }
+            }
             let id = st.create_item(coll, &item)?;
             Ok(text(json!({
                 "status": "stored",
@@ -351,6 +376,31 @@ pub fn call(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
         }
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// Whether a human approval in `rows` opens the `vault_store` bypass window
+/// for `coll_id`: an approved decision (not a deny, not a pending row) whose
+/// `decided_at` is within the last `window` seconds. Rows written before 0.5
+/// carry an empty `collection_id` and belong to the default collection.
+fn store_window_allows(
+    rows: &[Request],
+    coll_id: &str,
+    default_id: &str,
+    t: u64,
+    window: u64,
+) -> bool {
+    rows.iter().any(|r| {
+        let same_coll =
+            r.collection_id == coll_id || (r.collection_id.trim().is_empty() && coll_id == default_id);
+        same_coll
+            && matches!(
+                r.status.as_str(),
+                "approved_once" | "approved_clone" | "used"
+            )
+            && r.decided_at > 0
+            && t >= r.decided_at
+            && t - r.decided_at <= window
+    })
 }
 
 fn pick<'a>(items: &'a [Item], term: &str) -> Option<&'a Item> {
@@ -402,3 +452,53 @@ pub fn ok_json(id: Value, result: Value) -> Value {
 }
 
 pub fn _unused(_: crypto::GateError) {}
+
+#[cfg(test)]
+mod store_window_tests {
+    use super::*;
+
+    fn row(id: &str, coll: &str, status: &str, decided_at: u64) -> Request {
+        Request {
+            id: id.to_string(),
+            term: "t".into(),
+            reason: String::new(),
+            item_id: "i".into(),
+            item_name: "Item".into(),
+            status: status.into(),
+            created_at: decided_at.saturating_sub(10),
+            expires_at: decided_at + 600,
+            decided_at,
+            used_at: 0,
+            agent: "mcp".into(),
+            collection_id: coll.into(),
+            collection_label: "team".into(),
+            decided_by: "web".into(),
+        }
+    }
+
+    #[test]
+    fn fresh_approval_in_the_same_collection_opens_the_window() {
+        let rows = vec![row("a", "team", "approved_once", 1000)];
+        assert!(store_window_allows(&rows, "team", "team", 1010, 60));
+        assert!(store_window_allows(&rows, "team", "team", 1060, 60));
+        assert!(!store_window_allows(&rows, "team", "team", 1061, 60));
+    }
+
+    #[test]
+    fn deny_pending_and_other_collections_do_not_count() {
+        let rows = vec![
+            row("a", "team", "denied", 1000),
+            row("b", "team", "pending", 1000),
+            row("c", "team", "expired", 1000),
+            row("d", "db", "approved_clone", 1000),
+        ];
+        assert!(!store_window_allows(&rows, "team", "team", 1005, 60));
+    }
+
+    #[test]
+    fn legacy_rows_belong_to_the_default_collection() {
+        let rows = vec![row("a", "", "approved_clone", 1000)];
+        assert!(store_window_allows(&rows, "team", "team", 1010, 60));
+        assert!(!store_window_allows(&rows, "db", "team", 1010, 60));
+    }
+}

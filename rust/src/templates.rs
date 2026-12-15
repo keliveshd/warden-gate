@@ -135,6 +135,10 @@ pub struct ConsolePage {
     pub policy_rules: Vec<String>,
     pub policy_path: String,
     pub policy_error: String,
+    /// Per-kind TTL overrides in force (`request → 600 秒` …), in file order.
+    pub ttl_rules: Vec<String>,
+    pub ttl_path: String,
+    pub ttl_error: String,
 }
 
 /// One bound device / channel, as `/ui/devices` renders it.
@@ -362,6 +366,9 @@ mod drift_tests {
                 policy_rules: vec!["prod-* once".into()],
                 policy_path: "/data/policy.txt".into(),
                 policy_error: String::new(),
+                ttl_rules: vec!["request → 600 秒".into()],
+                ttl_path: "/data/ttl.txt".into(),
+                ttl_error: String::new(),
             }),
             render(&DevicesPage {
                 toast: String::new(),

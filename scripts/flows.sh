@@ -930,6 +930,80 @@ JSON
     fi
 fi
 
+# ── scenario 9: per-kind TTL windows ──────────────────────────────────────
+# The ttl file is read at boot, so this is a box of its own: `redeem 3` makes a
+# freshly approved one-time grant stop being redeemable after three seconds,
+# and `store 600` turns vault_store into a window that only a recent human
+# approval opens. `request` is shown on /ui (the vault-less box cannot file a
+# fresh request to observe it).
+D12="$(mktemp -d)/box12"
+mkdir -p "$D12"
+seed_setup "$D12" ''
+seed_ledger "$D12"
+printf 'request 600\nredeem 3\nstore 600\n' >"$D12/ttl.txt"
+chmod 644 "$D12/ttl.txt"
+fix_owner "$D12"
+read -r P12 I12 N12 <<<"$(start_box ttl "$D12" 9)" || true
+if [[ -z "${P12:-}" ]]; then
+    bad "the ttl box starts" "docker run failed"
+else
+    BOXES+=("$N12")
+    INT12="http://127.0.0.1:$I12"
+    PUB12="http://127.0.0.1:$P12"
+    J12="$(mktemp)"
+    login "$J12" "$I12" >/dev/null
+    expect_in "the console lists the windows in file order" 'request → 600 秒' "$INT12/ui" -b "$J12"
+    expect_in "and names the file the windows came from" '/data/ttl.txt' "$INT12/ui" -b "$J12"
+
+    # store: without a recent approval the write is refused before the vault
+    # is touched, so the box needs no reachable vault to test the gate.
+    expect_in "vault_store is refused while no approval is fresh" 'store window' \
+        -X POST "$PUB12/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_store","arguments":{"name":"fresh-one","password":"p"}}}'
+
+    # A real decision through the signed once-link opens the window and starts
+    # the 3-second redemption clock for flowp1.
+    ASK12="$(curl -s "$PUB12/approve?id=flowp1&mode=ask")"
+    ONCE12="$(grep -o '/approve?[^"]*mode=once[^"]*' <<<"$ASK12" | head -1 | sed 's/&amp;/\&/g')"
+    if [[ -n "$ONCE12" ]]; then
+        expect "the signed once-link approves flowp1" 200 "$PUB12$ONCE12"
+    else
+        bad "the signed once-link approves flowp1" "no mode=once link"
+    fi
+    sleep 1
+    if curl -s -X POST "$PUB12/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_store","arguments":{"name":"fresh-one","password":"p"}}}' \
+        | grep -q 'store window'; then
+        bad "a fresh approval opens the store window" \
+            "$(curl -s -X POST "$PUB12/mcp" -H 'content-type: application/json' \
+                -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_store","arguments":{"name":"fresh-one","password":"p"}}}' | head -c 200)"
+    else
+        ok "a fresh approval opens the store window"
+    fi
+
+    ST12="$(curl -s -X POST "$PUB12/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vault_request_status","arguments":{"request_id":"flowp1"}}}')"
+    STP12="$(printf '%s' "$ST12" | sed 's/\\//g')"
+    EXP12="$(printf '%s' "$STP12" | grep -o '"expires_at":[0-9]*' | head -1 | cut -d: -f2)"
+    LEFT12=$(( ${EXP12:-0} - $(date +%s) ))
+    if printf '%s' "$STP12" | grep -q 'approved_once' && [[ "$LEFT12" -ge 0 && "$LEFT12" -le 4 ]]; then
+        ok "an approved grant gets the redeem window, not the env default ($LEFT12 s left)"
+    else
+        bad "an approved grant gets the redeem window" "left=$LEFT12 body=$(printf '%s' "$STP12" | head -c 200)"
+    fi
+
+    # The bug this change fixes: an approved one-time grant past its window
+    # must not be redeemable any more.
+    sleep 4
+    RD12="$(curl -s -X POST "$PUB12/mcp" -H 'content-type: application/json' \
+        -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vault_redeem","arguments":{"request_id":"flowp1"}}}')"
+    if printf '%s' "$RD12" | sed 's/\\//g' | grep -q 'redemption window has closed'; then
+        ok "an approved grant past its redemption window is not redeemable"
+    else
+        bad "an approved grant past its redemption window is not redeemable" "$(printf '%s' "$RD12" | head -c 200)"
+    fi
+fi
+
 say "results"
 printf '  %d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 if [[ "$FAIL_N" -gt 0 ]]; then

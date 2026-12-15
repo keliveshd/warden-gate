@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Added
+- **Per-kind TTL windows.** `GATE_TTL_FILE` (default `/data/ttl.txt`) holds
+  `<kind> <seconds>` per line: `request` overrides `REQUEST_TTL_SECONDS` for a
+  new pending request, `redeem` overrides `ONCE_TTL_SECONDS` for an
+  `approved_once` grant, and `store` is the `vault_store` bypass window — when
+  positive, a store into a collection is allowed only while a human approved a
+  request for that collection within the last N seconds; `0` or absent keeps
+  writes open as before. The file is read once at startup, listed on `/ui`
+  (including unreadable lines), and `GATE_TTL_FILE` names its path.
 - **Per-term policy: what shape a grant may take.** `GATE_POLICY_FILE` (default
   `/data/policy.txt`) holds `<glob> <once|clone|deny>` per line, same matcher and
   same whole-name rule as the deny-list, and **the first match wins** — so a
@@ -57,6 +65,8 @@
   asks for a relogin (`relogin:true`), later ones do not.
 
 ### Fixed
+- An `approved_once` grant was redeemable past its `expires_at`; expiry is
+  now enforced when redeeming (`vault_redeem` answers `expired`).
 - A restore could look like data loss: `Store::open` drops a ledger line it
   cannot parse, and the next append rewrites the file from memory, so an id the
   live box has already forgotten can never be restored. The import now reports

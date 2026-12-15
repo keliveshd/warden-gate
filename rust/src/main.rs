@@ -3,6 +3,7 @@
 mod audit;
 mod deny;
 mod policy;
+mod ttl;
 mod backup;
 mod bw;
 mod console;
@@ -168,6 +169,8 @@ pub struct Config {
     /// What shape a grant may take, per name. Read once at startup for the
     /// same reason as the deny-list: the console must show what is in force.
     pub policy: policy::Policy,
+    /// Per-kind TTL overrides (`GATE_TTL_FILE`), read once at startup.
+    pub ttl: ttl::Ttl,
     /// Public base of the ntfy server, used for the app deep link and QR.
     pub ntfy_public: String,
     /// ntfy channel; empty `NTFY_TOPIC` disables it.
@@ -460,6 +463,7 @@ impl Config {
             device_prefix: env("GATE_DEVICE_PREFIX", "wg"),
             deny: deny::Deny::load(&env("GATE_DENY_FILE", "/data/deny.txt")),
             policy: policy::Policy::load(&env("GATE_POLICY_FILE", "/data/policy.txt")),
+            ttl: ttl::Ttl::load(&env("GATE_TTL_FILE", "/data/ttl.txt")),
             ntfy_public: env("NTFY_PUBLIC_URL", ""),
             ntfy: ntfy::Ntfy::new(
                 env("NTFY_URL", "https://ntfy.sh"),
@@ -794,7 +798,8 @@ impl AppState {
             }
             return Ok(existing);
         }
-        let req = mcp::make_request(term, args, item, coll, self.cfg.request_ttl);
+        let ttl = self.cfg.ttl.request_seconds(self.cfg.request_ttl);
+        let req = mcp::make_request(term, args, item, coll, ttl);
         let saved = self.store.add(req);
         self.notify(&saved);
         Ok(saved)
@@ -931,7 +936,12 @@ impl AppState {
 
     pub fn expire_if_needed(&self, id: &str) -> Option<Request> {
         let req = self.store.get(id)?;
-        if req.status == "pending" && now() > req.expires_at {
+        // A pending request whose window closed, or an approved one-time grant
+        // whose redemption window closed: both are dead once `expires_at` has
+        // passed.
+        let timed_out = now() > req.expires_at
+            && matches!(req.status.as_str(), "pending" | "approved_once");
+        if timed_out {
             return self.store.update(id, |r| r.status = "expired".into());
         }
         Some(req)
@@ -968,7 +978,7 @@ impl AppState {
         let by = source.to_string();
         let result = match mode {
             "once" => {
-                let until = now() + self.cfg.once_ttl;
+                let until = now() + self.cfg.ttl.redeem_seconds(self.cfg.once_ttl);
                 self.store.update(id, |r| {
                     r.status = "approved_once".into();
                     r.decided_at = now();
@@ -2088,6 +2098,9 @@ async fn ui(
             .collect(),
         policy_path: st.cfg.policy.path.clone(),
         policy_error: st.cfg.policy.error.clone().unwrap_or_default(),
+        ttl_rules: st.cfg.ttl.lines(),
+        ttl_path: st.cfg.ttl.path.clone(),
+        ttl_error: st.cfg.ttl.error.clone().unwrap_or_default(),
     });
     Html(page).into_response()
 }
@@ -3402,6 +3415,7 @@ mod setup_state_tests {
             retired_approve: Vec::new(),
             deny: deny::Deny::default(),
             policy: policy::Policy::default(),
+            ttl: ttl::Ttl::default(),
         }
     }
 
