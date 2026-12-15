@@ -100,7 +100,6 @@ impl Device {
     }
 }
 
-
 pub fn slug(s: &str) -> String {
     let mut out = String::new();
     for ch in s.chars() {
@@ -208,7 +207,12 @@ impl Devices {
             // operator pointing it at another volume) — truncating would
             // otherwise replace the link with a regular file.
             let target = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-            match OpenOptions::new().create(true).write(true).truncate(true).open(&target) {
+            match OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&target)
+            {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(buf.as_bytes()) {
                         eprintln!("devices: rewrite failed: {e}");
@@ -465,7 +469,11 @@ mod tests {
         let d = Devices::open(&path);
         assert_eq!(d.all().len(), 1, "one device, however many lines");
         let on_disk = std::fs::read_to_string(&path).expect("read back");
-        assert_eq!(on_disk.lines().count(), 1, "the file is rewritten clean: {on_disk}");
+        assert_eq!(
+            on_disk.lines().count(),
+            1,
+            "the file is rewritten clean: {on_disk}"
+        );
 
         // And a clean file is left alone: no rewrite on every start.
         let d = Devices::open(&path);
@@ -514,7 +522,10 @@ mod tests {
         let d = Devices::open(&path);
         assert_eq!(d.all().len(), 1);
         assert_eq!(
-            std::fs::read_to_string(&path).expect("read").lines().count(),
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .lines()
+                .count(),
             1,
             "the rewrite happened in place"
         );

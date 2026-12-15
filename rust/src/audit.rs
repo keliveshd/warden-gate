@@ -18,7 +18,8 @@ use crate::store::Request;
 
 /// Column order is part of the format: append new fields at the end, never
 /// insert them, so a spreadsheet built against this header keeps working.
-pub const HEADER: &str = "id,created_at,decided_at,expires_at,status,term,item_name,collection,agent,decided_by,used";
+pub const HEADER: &str =
+    "id,created_at,decided_at,expires_at,status,term,item_name,collection,agent,decided_by,used";
 
 /// Render one ledger as CSV, header first. Always ends with a newline, and an
 /// empty ledger is the header alone (never an error, never a 404).
@@ -44,7 +45,11 @@ pub fn csv(rows: &[Request]) -> String {
             },
             r.agent.clone(),
             r.decided_by.clone(),
-            if r.used_at > 0 { "yes".to_string() } else { String::new() },
+            if r.used_at > 0 {
+                "yes".to_string()
+            } else {
+                String::new()
+            },
         ];
         for (i, cell) in cells.iter().enumerate() {
             if i > 0 {

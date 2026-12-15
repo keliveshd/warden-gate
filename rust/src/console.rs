@@ -100,7 +100,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len())
@@ -175,7 +175,9 @@ fn clear_session_cookie() -> String {
 fn secret_eq(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
     let hb = Sha256::digest(b.as_bytes());
-    ha.iter().zip(hb.iter()).fold(true, |acc, (x, y)| acc & (x == y))
+    ha.iter()
+        .zip(hb.iter())
+        .fold(true, |acc, (x, y)| acc & (x == y))
 }
 
 pub(crate) fn pct(s: &str) -> String {
@@ -216,9 +218,6 @@ pub(crate) fn login_redirect(headers: &HeaderMap, next: &str) -> Response {
     }
     redirect_to(&format!("/ui/login?next={}", pct(&clean_next(Some(next)))))
 }
-
-/// Session/theme bootstrap shared by every page that does not ship its own
-/// theme switcher. Reads `wg-theme` first, then the OS preference, and only
 
 /// The whole console design system: tokens, primitives, and the components the
 /// approval board, the device page and the auth cards share. `main.rs`
@@ -299,7 +298,13 @@ fn login_gate(st: &AppState) -> Option<Response> {
         accent = accent("warn"),
         hours = st.cfg.session_hours.max(1),
     );
-    Some((StatusCode::FORBIDDEN, Html(shell("需要安全网络 · warden-gate", &body))).into_response())
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            Html(shell("需要安全网络 · warden-gate", &body)),
+        )
+            .into_response(),
+    )
 }
 
 fn login_html(next: &str, err: &str, gate_hint: &str, hours: u64) -> String {
@@ -345,7 +350,13 @@ pub(crate) async fn login_page(
     if console_ok(&st, &headers) {
         return redirect_to(&next);
     }
-    Html(login_html(&next, "", &gate_hint(&st), st.cfg.session_hours.max(1))).into_response()
+    Html(login_html(
+        &next,
+        "",
+        &gate_hint(&st),
+        st.cfg.session_hours.max(1),
+    ))
+    .into_response()
 }
 
 pub(crate) async fn login_submit(
@@ -365,7 +376,10 @@ pub(crate) async fn login_submit(
     let (user, pass) = st.admin_creds();
     let ok = secret_eq(f.user.trim(), &user) && secret_eq(&f.pass, &pass);
     if !ok {
-        eprintln!("console: rejected login for {:?}", crate::one_line(&f.user, 40));
+        eprintln!(
+            "console: rejected login for {:?}",
+            crate::one_line(&f.user, 40)
+        );
         return (
             StatusCode::UNAUTHORIZED,
             Html(login_html(
@@ -506,7 +520,11 @@ fn forbidden_token(ip_lan: bool) -> Response {
 也会打印在容器日志里。</p>
 </div>"#
     );
-    (StatusCode::FORBIDDEN, Html(shell("setup · warden-gate", &body))).into_response()
+    (
+        StatusCode::FORBIDDEN,
+        Html(shell("setup · warden-gate", &body)),
+    )
+        .into_response()
 }
 
 pub(crate) async fn setup_page(
@@ -538,12 +556,15 @@ fn setup_html(st: &AppState) -> String {
         email: &st.cfg.email,
         public_base: &st.cfg.public_base,
         setup_path: &st.cfg.setup_path,
-        pass_placeholder: if has_pass { "已配置，留空保持不变" } else { "主口令" },
+        pass_placeholder: if has_pass {
+            "已配置，留空保持不变"
+        } else {
+            "主口令"
+        },
         has_pass,
         access_note: "内网免 token，或 token 校验通过",
     })
 }
-
 
 #[derive(Deserialize)]
 pub(crate) struct ProbeBody {
@@ -647,7 +668,10 @@ pub(crate) async fn setup_probe(
     match out {
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
         Ok(Err(e)) => json_err(StatusCode::BAD_GATEWAY, e),
-        Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("probe 中断：{e}")),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("probe 中断：{e}"),
+        ),
     }
 }
 
@@ -710,7 +734,10 @@ pub(crate) struct AuthForm {
 
 /// One-off authorization for the "manual" scheme: the credentials arrive here,
 /// unlock the session, and stay in memory only.
-pub(crate) async fn authorize_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub(crate) async fn authorize_page(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     if !console_ok(&st, &headers) {
         return login_redirect(&headers, "/ui/authorize");
     }
@@ -846,7 +873,10 @@ pub(crate) async fn setup_save(
         if colls.iter().any(|x| x.label.eq_ignore_ascii_case(&label)) {
             return json_err(StatusCode::BAD_REQUEST, format!("集合显示名重复：{label}"));
         }
-        colls.push(Coll { id: id.to_string(), label });
+        colls.push(Coll {
+            id: id.to_string(),
+            label,
+        });
     }
     if colls.is_empty() {
         // Old page, or an operator filling in by hand: fall back to the scalar.
@@ -914,9 +944,7 @@ pub(crate) async fn setup_save(
     }
 
     let mut stored_key = String::new();
-    if store_key
-        && (b.bw_client_id.trim().is_empty() || b.bw_client_secret.trim().is_empty())
-    {
+    if store_key && (b.bw_client_id.trim().is_empty() || b.bw_client_secret.trim().is_empty()) {
         return json_err(
             StatusCode::BAD_REQUEST,
             "「只保存派生密钥」需要这个账号的 API key：client_id 和 client_secret 都必填",
@@ -1004,18 +1032,23 @@ pub(crate) async fn setup_save(
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_else(|| json!({}));
     let str_of = |v: &Value, k: &str| -> String {
-        v.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
+        v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
     };
     let keep_ui_user = {
         let stored = str_of(&existing, "ui_user");
-        if stored.is_empty() { st.admin_creds().0 } else { stored }
+        if stored.is_empty() {
+            st.admin_creds().0
+        } else {
+            stored
+        }
     };
     let keep_ui_pass = {
         let stored = str_of(&existing, "ui_pass");
-        if stored.is_empty() { st.admin_creds().1 } else { stored }
+        if stored.is_empty() {
+            st.admin_creds().1
+        } else {
+            stored
+        }
     };
 
     let doc = json!({
@@ -1220,8 +1253,7 @@ fn persist_merge(path: &str, patch: Value) -> std::io::Result<String> {
         std::fs::copy(path, &backup)?;
     }
 
-    let bytes = serde_json::to_vec_pretty(&doc)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
     if let Some(dir) = std::path::Path::new(path).parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1307,7 +1339,11 @@ pub(crate) async fn init_submit(
         return (StatusCode::BAD_REQUEST, Html(init_html(e))).into_response();
     }
     if f.pass != f.pass2 {
-        return (StatusCode::BAD_REQUEST, Html(init_html("两次输入的口令不一致"))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(init_html("两次输入的口令不一致")),
+        )
+            .into_response();
     }
 
     let patch = json!({
@@ -1478,7 +1514,6 @@ pub(crate) async fn reset_submit(
         .into_response()
 }
 
-
 #[cfg(test)]
 mod lan_tests {
     use super::{client_ip, forwarded_ip, ip_is_lan};
@@ -1498,7 +1533,14 @@ mod lan_tests {
 
     #[test]
     fn private_ranges_are_lan() {
-        for ip in ["127.0.0.1", "10.1.2.3", "172.18.0.5", "192.168.31.9", "::1", "fd00::1"] {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.18.0.5",
+            "192.168.31.9",
+            "::1",
+            "fd00::1",
+        ] {
             assert!(ip_is_lan(ip.parse().expect("ip")), "{ip} should be LAN");
         }
         for ip in ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"] {
@@ -1677,11 +1719,14 @@ pub(crate) async fn rotate_submit(
     let path = st.cfg.setup_path.clone();
     let written = tokio::task::spawn_blocking(move || persist_merge(&path, Value::Object(patch)))
         .await
-        .unwrap_or_else(|e| Err(std::io::Error::new(std::io::ErrorKind::Other, e)));
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
     if let Err(e) = written {
         return ui_err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("新密钥已经生效，但写 {} 失败：{e}（重启后会退回旧值）", st.cfg.setup_path),
+            format!(
+                "新密钥已经生效，但写 {} 失败：{e}（重启后会退回旧值）",
+                st.cfg.setup_path
+            ),
         );
     }
 

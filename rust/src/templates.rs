@@ -262,8 +262,15 @@ mod tests {
     #[test]
     fn every_page_renders_a_full_document() {
         let pages = [
-            render(&InitPage { err: "", show_err: false }),
-            render(&ResetPage { user: "owner", err: "", show_err: false }),
+            render(&InitPage {
+                err: "",
+                show_err: false,
+            }),
+            render(&ResetPage {
+                user: "owner",
+                err: "",
+                show_err: false,
+            }),
             render(&KitPage),
             render(&SetupPage {
                 token: "t",
@@ -319,8 +326,15 @@ mod drift_tests {
                 gate_hint: "",
                 hours: 1,
             }),
-            render(&InitPage { err: "", show_err: false }),
-            render(&ResetPage { user: "owner", err: "", show_err: false }),
+            render(&InitPage {
+                err: "",
+                show_err: false,
+            }),
+            render(&ResetPage {
+                user: "owner",
+                err: "",
+                show_err: false,
+            }),
             render(&KitPage),
             render(&SetupPage {
                 token: "t",

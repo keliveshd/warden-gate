@@ -69,7 +69,10 @@ impl Unlocker {
         let now = Instant::now();
         map.retain(|_, (exp, _)| *exp > now);
         map.insert(device.to_string(), (now + CHALLENGE_TTL, nonce.clone()));
-        (nonce, B64.encode(self.server.public_key().to_encoded_point(false).as_bytes()))
+        (
+            nonce,
+            B64.encode(self.server.public_key().to_encoded_point(false).as_bytes()),
+        )
     }
 
     /// Verify the device signature, decrypt the key, and hold it until the TTL.
@@ -106,14 +109,18 @@ impl Unlocker {
             .decode(device_key_b64.trim())
             .map_err(|e| format!("设备公钥不是合法 base64：{e}"))?;
         let vk = VerifyingKey::from_sec1_bytes(&pk).map_err(|e| format!("设备公钥不可用：{e}"))?;
-        let sig_raw = B64.decode(sig_b64).map_err(|e| format!("签名不是合法 base64：{e}"))?;
+        let sig_raw = B64
+            .decode(sig_b64)
+            .map_err(|e| format!("签名不是合法 base64：{e}"))?;
         // WebCrypto emits P1363 (r‖s, 64 bytes), which is what p256 wants here.
         let sig = Signature::from_slice(&sig_raw).map_err(|e| format!("签名格式不对：{e}"))?;
         let msg = format!("unlock|{device}|{nonce}|{ts}");
         vk.verify(msg.as_bytes(), &sig)
             .map_err(|_| "签名校验失败：这台设备没有解锁权限".to_string())?;
 
-        let eph = B64.decode(eph_b64).map_err(|e| format!("临时公钥不是合法 base64：{e}"))?;
+        let eph = B64
+            .decode(eph_b64)
+            .map_err(|e| format!("临时公钥不是合法 base64：{e}"))?;
         let peer = PublicKey::from_sec1_bytes(&eph).map_err(|e| format!("临时公钥不可用：{e}"))?;
         let shared = diffie_hellman(self.server.to_nonzero_scalar(), peer.as_affine());
         let hk = Hkdf::<Sha256>::new(Some(nonce.as_bytes()), shared.raw_secret_bytes());
@@ -121,13 +128,20 @@ impl Unlocker {
         hk.expand(b"wg-unlock-v1", &mut okm)
             .map_err(|_| "密钥派生失败".to_string())?;
 
-        let iv = B64.decode(iv_b64).map_err(|e| format!("IV 不是合法 base64：{e}"))?;
-        let boxed = B64.decode(box_b64).map_err(|e| format!("密文不是合法 base64：{e}"))?;
+        let iv = B64
+            .decode(iv_b64)
+            .map_err(|e| format!("IV 不是合法 base64：{e}"))?;
+        let boxed = B64
+            .decode(box_b64)
+            .map_err(|e| format!("密文不是合法 base64：{e}"))?;
         let cipher = Aes256Gcm::new_from_slice(&okm).map_err(|_| "加密器初始化失败".to_string())?;
         let mut raw = cipher
             .decrypt(
                 iv.as_slice().into(),
-                Payload { msg: &boxed, aad: nonce.as_bytes() },
+                Payload {
+                    msg: &boxed,
+                    aad: nonce.as_bytes(),
+                },
             )
             .map_err(|_| "解密失败：挑战与密文不配套".to_string())?;
 
@@ -142,7 +156,9 @@ impl Unlocker {
     pub fn state(&self) -> (bool, u64) {
         let mut slot = self.key.lock().expect("unlock lock");
         match slot.as_ref() {
-            Some((_, exp)) if *exp > Instant::now() => (true, exp.duration_since(Instant::now()).as_secs()),
+            Some((_, exp)) if *exp > Instant::now() => {
+                (true, exp.duration_since(Instant::now()).as_secs())
+            }
             Some(_) => {
                 *slot = None;
                 (false, 0)
@@ -255,7 +271,13 @@ mod tests {
         let iv = [7u8; 12];
         let cipher = Aes256Gcm::new_from_slice(&okm).unwrap();
         let boxed = cipher
-            .encrypt(iv.as_slice().into(), Payload { msg: &raw_key, aad: nonce.as_bytes() })
+            .encrypt(
+                iv.as_slice().into(),
+                Payload {
+                    msg: &raw_key,
+                    aad: nonce.as_bytes(),
+                },
+            )
             .unwrap();
 
         let ts = crate::store::now();
@@ -283,7 +305,13 @@ mod tests {
         hk2.expand(b"wg-unlock-v1", &mut okm2).unwrap();
         let cipher2 = Aes256Gcm::new_from_slice(&okm2).unwrap();
         let boxed2 = cipher2
-            .encrypt(iv.as_slice().into(), Payload { msg: &raw_key, aad: nonce2.as_bytes() })
+            .encrypt(
+                iv.as_slice().into(),
+                Payload {
+                    msg: &raw_key,
+                    aad: nonce2.as_bytes(),
+                },
+            )
             .unwrap();
         let ts2 = crate::store::now();
         let msg2 = format!("unlock|dev1|{nonce2}|{ts2}");
@@ -312,9 +340,27 @@ mod tests {
         let u = Unlocker::new(1);
         let (nonce, _) = u.challenge("dev1");
         // First use consumes the challenge; the second call has nothing to consume.
-        let e = u.open("dev1", &nonce, crate::store::now(), "AA", "AA", "AA", "AA", "AA");
+        let e = u.open(
+            "dev1",
+            &nonce,
+            crate::store::now(),
+            "AA",
+            "AA",
+            "AA",
+            "AA",
+            "AA",
+        );
         assert!(e.is_err());
-        let e2 = u.open("dev1", &nonce, crate::store::now(), "AA", "AA", "AA", "AA", "AA");
+        let e2 = u.open(
+            "dev1",
+            &nonce,
+            crate::store::now(),
+            "AA",
+            "AA",
+            "AA",
+            "AA",
+            "AA",
+        );
         assert!(e2.unwrap_err().contains("没有待用的解锁挑战"));
     }
 }

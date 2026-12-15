@@ -1,21 +1,21 @@
 //! warden-gate: single-binary MCP gate for Vaultwarden.
 
 mod audit;
-mod deny;
-mod policy;
-mod ttl;
 mod backup;
 mod bw;
 mod console;
 mod crypto;
+mod deny;
 mod devices;
 mod mcp;
 mod ntfy;
 mod oauth;
+mod policy;
 mod push;
 mod store;
-mod unlock;
 mod templates;
+mod ttl;
+mod unlock;
 
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -71,7 +71,10 @@ pub fn parse_collections(
             "" => "AgentSecrets".to_string(),
             l => l.to_string(),
         };
-        return Ok(vec![Coll { id: id.to_string(), label }]);
+        return Ok(vec![Coll {
+            id: id.to_string(),
+            label,
+        }]);
     }
     for (n, entry) in raw.split(',').enumerate() {
         let entry = entry.trim();
@@ -83,7 +86,10 @@ pub fn parse_collections(
             None => (entry, ""),
         };
         if id.is_empty() {
-            return Err(format!("COLLECTIONS: entry {} has no id ({entry:?})", n + 1));
+            return Err(format!(
+                "COLLECTIONS: entry {} has no id ({entry:?})",
+                n + 1
+            ));
         }
         let label = if label.is_empty() {
             id.chars().take(8).collect::<String>()
@@ -91,7 +97,9 @@ pub fn parse_collections(
             label.to_string()
         };
         if label.contains(',') || label.contains(':') {
-            return Err(format!("COLLECTIONS: label {label:?} must not contain ':' or ','"));
+            return Err(format!(
+                "COLLECTIONS: label {label:?} must not contain ':' or ','"
+            ));
         }
         if out.iter().any(|c| c.id == id) {
             return Err(format!("COLLECTIONS: duplicate id {id}"));
@@ -99,10 +107,16 @@ pub fn parse_collections(
         if out.iter().any(|c| c.label.eq_ignore_ascii_case(&label)) {
             return Err(format!("COLLECTIONS: duplicate label {label:?}"));
         }
-        out.push(Coll { id: id.to_string(), label });
+        out.push(Coll {
+            id: id.to_string(),
+            label,
+        });
     }
     if out.len() > MAX {
-        return Err(format!("COLLECTIONS: at most {MAX} entries (got {})", out.len()));
+        return Err(format!(
+            "COLLECTIONS: at most {MAX} entries (got {})",
+            out.len()
+        ));
     }
     Ok(out)
 }
@@ -298,10 +312,11 @@ impl Config {
         if key.is_empty() {
             return None;
         }
-        self.collections
-            .iter()
-            .find(|c| c.id == key)
-            .or_else(|| self.collections.iter().find(|c| c.label.eq_ignore_ascii_case(key)))
+        self.collections.iter().find(|c| c.id == key).or_else(|| {
+            self.collections
+                .iter()
+                .find(|c| c.label.eq_ignore_ascii_case(key))
+        })
     }
 
     /// `"team, db"` — used in tool descriptions and error messages.
@@ -325,13 +340,12 @@ impl Config {
         !vault_ok
             || self.org_id.trim().is_empty()
             || self.collections.is_empty()
-            || (self.session_secret.is_empty()
-                && self.approve_secret == "change-me-too")
-            // The placeholder only blocks when nothing was ever minted: a box
-            // that rotated (or whose wizard run minted a secret) is configured,
-            // even though the env still carries the default. Without this, the
-            // first rotation reopened /setup and blanked ui_pass on every
-            // deployment that authenticates at the edge.
+            || (self.session_secret.is_empty() && self.approve_secret == "change-me-too")
+        // The placeholder only blocks when nothing was ever minted: a box
+        // that rotated (or whose wizard run minted a secret) is configured,
+        // even though the env still carries the default. Without this, the
+        // first rotation reopened /setup and blanked ui_pass on every
+        // deployment that authenticates at the edge.
     }
 
     fn with_setup_file(mut self) -> Self {
@@ -371,7 +385,10 @@ impl Config {
                     "" => id.chars().take(8).collect::<String>(),
                     l => l.to_string(),
                 };
-                list.push(Coll { id: id.to_string(), label });
+                list.push(Coll {
+                    id: id.to_string(),
+                    label,
+                });
             }
             if !list.is_empty() {
                 self.collections = list;
@@ -420,7 +437,10 @@ impl Config {
             client_secret: env("BW_CLIENTSECRET", ""),
             user_key: env("GATE_USER_KEY", ""),
             auth_mode: env("GATE_AUTH_MODE", ""),
-            unlock_minutes: env("GATE_UNLOCK_MINUTES", "15").trim().parse().unwrap_or(15),
+            unlock_minutes: env("GATE_UNLOCK_MINUTES", "15")
+                .trim()
+                .parse()
+                .unwrap_or(15),
             org_id: env("ORG_ID", ""),
             collections: parse_collections(
                 &env("COLLECTIONS", ""),
@@ -710,7 +730,7 @@ impl AppState {
             token: cfg.gate_token.clone(),
             rotated: false,
             session: cfg.session_secret.clone(),
-            retired: cfg.retired_approve.iter().rev().cloned().take(3).collect(),
+            retired: cfg.retired_approve.iter().rev().take(3).cloned().collect(),
         };
         Self {
             cfg,
@@ -939,8 +959,8 @@ impl AppState {
         // A pending request whose window closed, or an approved one-time grant
         // whose redemption window closed: both are dead once `expires_at` has
         // passed.
-        let timed_out = now() > req.expires_at
-            && matches!(req.status.as_str(), "pending" | "approved_once");
+        let timed_out =
+            now() > req.expires_at && matches!(req.status.as_str(), "pending" | "approved_once");
         if timed_out {
             return self.store.update(id, |r| r.status = "expired".into());
         }
@@ -1078,7 +1098,6 @@ impl DecideError {
         }
     }
 }
-
 
 /// Human-friendly age for the console tables; the screenshot in the README is
 /// the only place a raw epoch would look out of place, and it reads better
@@ -1218,7 +1237,11 @@ fn verify(st: &AppState, id: &str, mode: &str, exp: u64, sig: &str, dev: &str) -
     order.sort_by_key(|s| s.len());
     for (i, cand) in order.iter().enumerate() {
         if matches(cand) {
-            return if i == 0 || cand == &live { Sig::Ok } else { Sig::Rotated };
+            return if i == 0 || cand == &live {
+                Sig::Ok
+            } else {
+                Sig::Rotated
+            };
         }
     }
     Sig::Bad
@@ -1276,10 +1299,14 @@ fn api_error(code: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 fn see_other(location: &str) -> Response {
-    ([( "location", location.to_string())], StatusCode::SEE_OTHER).into_response()
+    ([("location", location.to_string())], StatusCode::SEE_OTHER).into_response()
 }
 
-async fn register_pwa(State(st): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+async fn register_pwa(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     if !console_ok(&st, &headers) {
         return api_error(StatusCode::UNAUTHORIZED, "先登录控制台，再登记这台设备");
     }
@@ -1293,7 +1320,10 @@ async fn register_pwa(State(st): State<Arc<AppState>>, headers: HeaderMap, body:
     };
     // An uncompressed P-256 point is 65 bytes and starts with 0x04.
     if raw.len() != 65 || raw[0] != 0x04 {
-        return api_error(StatusCode::BAD_REQUEST, "公钥必须是未压缩的 P-256 点（65 字节，0x04 开头）");
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "公钥必须是未压缩的 P-256 点（65 字节，0x04 开头）",
+        );
     }
     let ua = headers
         .get("user-agent")
@@ -1339,7 +1369,11 @@ async fn unlock_page(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Res
 /// there and the page keeps asking for a paste.
 async fn unlock_key(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !console_ok(&st, &headers) {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "先登录控制台" }))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "先登录控制台" })),
+        )
+            .into_response();
     }
     no_store(Json(json!({ "key": st.cfg.user_key })).into_response())
 }
@@ -1355,10 +1389,16 @@ async fn unlock_challenge(
     let id = q.get("device").cloned().unwrap_or_default();
     let dev = match st.devices.get(&id) {
         Some(d) if d.is_pwa() && !d.revoked && !d.public_key.is_empty() => d,
-        _ => return api_error(StatusCode::NOT_FOUND, "这台设备没有解锁权限（先在 /ui/unlock 登记）"),
+        _ => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "这台设备没有解锁权限（先在 /ui/unlock 登记）",
+            )
+        }
     };
     let (nonce, server_key) = st.unlock.challenge(&dev.id);
-    Json(json!({ "device": dev.id, "nonce": nonce, "server_key": server_key, "ttl": 60 })).into_response()
+    Json(json!({ "device": dev.id, "nonce": nonce, "server_key": server_key, "ttl": 60 }))
+        .into_response()
 }
 
 /// `/ui/unlock` in `pwa` mode: the page worker cannot log in to the console
@@ -1371,13 +1411,20 @@ struct LendBody {
     key: String,
 }
 
-async fn unlock_lend(State(st): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+async fn unlock_lend(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     let ct = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if !ct.starts_with("application/json") {
-        return api_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "必须是 application/json");
+        return api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "必须是 application/json",
+        );
     }
     if headers
         .get("sec-fetch-site")
@@ -1414,7 +1461,11 @@ fn no_store(mut res: Response) -> Response {
     res
 }
 
-async fn unlock_submit(State(st): State<Arc<AppState>>, headers: HeaderMap, body: String) -> Response {
+async fn unlock_submit(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
     if !console_ok(&st, &headers) {
         return api_error(StatusCode::UNAUTHORIZED, "先登录控制台");
     }
@@ -1808,7 +1859,10 @@ async fn approve(
                 StatusCode::NOT_FOUND,
                 "warn",
                 "没有这条审批",
-                &format!("这个 ID 不存在，可能已被清理，或者链接没复制完整。请求 ID：{}", q.id),
+                &format!(
+                    "这个 ID 不存在，可能已被清理，或者链接没复制完整。请求 ID：{}",
+                    q.id
+                ),
                 &[("回到审批台", "/ui")],
             );
         };
@@ -1824,10 +1878,7 @@ async fn approve(
         // Only the shapes the policy allows are offered. A hidden button that
         // would be refused on click is worse than no button: it reads as a
         // server fault. `deny` is always offered — refusing is never blocked.
-        let allowed = st
-            .cfg
-            .policy
-            .action_for_either(&req.term, &req.item_name);
+        let allowed = st.cfg.policy.action_for_either(&req.term, &req.item_name);
         let offers = |mode: &str| match allowed {
             Some(a) => a.allows(mode),
             None => true,
@@ -1910,10 +1961,7 @@ async fn approve(
             // A retired secret is only retirable if it was ever signing here
             // *and* the request is still pending: an id that was never real
             // must not turn into a "your secret rotated" hint for a stranger.
-            let pending = st
-                .store
-                .get(&q.id)
-                .is_some_and(|r| r.status == "pending");
+            let pending = st.store.get(&q.id).is_some_and(|r| r.status == "pending");
             if !pending {
                 return console::notice_page(
                     StatusCode::FORBIDDEN,
@@ -2068,11 +2116,7 @@ async fn ui(
             at: ago(r.decided_at.max(r.created_at)),
         })
         .collect();
-    let vault_ready = st
-        .client
-        .lock()
-        .map(|c| c.has_session())
-        .unwrap_or(false);
+    let vault_ready = st.client.lock().map(|c| c.has_session()).unwrap_or(false);
     let toast = match q.m.as_deref() {
         Some(m) if !m.trim().is_empty() => m.trim().to_string(),
         _ => String::new(),
@@ -2086,7 +2130,13 @@ async fn ui(
         n: pending.len(),
         cards,
         hist,
-        deny_rules: st.cfg.deny.rules.iter().map(|r| r.pattern.clone()).collect(),
+        deny_rules: st
+            .cfg
+            .deny
+            .rules
+            .iter()
+            .map(|r| r.pattern.clone())
+            .collect(),
         deny_path: st.cfg.deny.path.clone(),
         deny_error: st.cfg.deny.error.clone().unwrap_or_default(),
         policy_rules: st
@@ -2104,7 +2154,6 @@ async fn ui(
     });
     Html(page).into_response()
 }
-
 
 async fn ui_approve(
     State(st): State<std::sync::Arc<AppState>>,
@@ -2215,7 +2264,8 @@ async fn push_subscribe(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let sub = push::Subscription::from_web_push(&body.endpoint, &body.keys.p256dh, &body.keys.auth, &ua);
+    let sub =
+        push::Subscription::from_web_push(&body.endpoint, &body.keys.p256dh, &body.keys.auth, &ua);
     st.push.upsert(sub.clone());
     // The console shows one row per channel; a PWA install is a device too.
     let dev = st.devices.upsert_push(&sub);
@@ -2343,7 +2393,14 @@ const ICON_PNG_512: &[u8] = include_bytes!("../static/icon-512.png");
 const ICON_TOUCH: &[u8] = include_bytes!("../static/apple-touch-icon.png");
 
 fn png_response(body: &'static [u8]) -> Response {
-    ([( "content-type", "image/png"), ("cache-control", "max-age=86400")], body).into_response()
+    (
+        [
+            ("content-type", "image/png"),
+            ("cache-control", "max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn icon_192() -> Response {
@@ -2664,10 +2721,7 @@ async fn backup_export(State(st): State<Arc<AppState>>, headers: HeaderMap) -> R
         Ok(b) => b,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("导出失败：{e}")),
     };
-    let disposition = format!(
-        "attachment; filename=\"warden-gate-backup-{}.json\"",
-        now()
-    );
+    let disposition = format!("attachment; filename=\"warden-gate-backup-{}.json\"", now());
     let mut res = body.into_response();
     let h = res.headers_mut();
     h.insert(
@@ -2930,14 +2984,37 @@ async fn device_test(
             Err(e) => (false, e),
         }
     } else {
-        let ok = st.ntfy.resolve_to(&dev.topic, "warden-gate", "channel test");
-        (ok, if ok { String::new() } else { "ntfy publish failed".to_string() })
+        let ok = st
+            .ntfy
+            .resolve_to(&dev.topic, "warden-gate", "channel test");
+        (
+            ok,
+            if ok {
+                String::new()
+            } else {
+                "ntfy publish failed".to_string()
+            },
+        )
     };
     st.devices.touch(&dev.id, ok, &err);
     let where_to = if dev.is_push() {
-        format!("/ui/devices?m={}", console::pct(if ok { "已推送到这台设备" } else { "推送失败" }))
+        format!(
+            "/ui/devices?m={}",
+            console::pct(if ok {
+                "已推送到这台设备"
+            } else {
+                "推送失败"
+            })
+        )
     } else {
-        format!("/ui/devices?m={}", console::pct(if ok { "已向 topic 发出一条" } else { "投递失败" }))
+        format!(
+            "/ui/devices?m={}",
+            console::pct(if ok {
+                "已向 topic 发出一条"
+            } else {
+                "投递失败"
+            })
+        )
     };
     (StatusCode::SEE_OTHER, [("location", where_to.as_str())]).into_response()
 }
@@ -2966,9 +3043,6 @@ async fn device_rotate(
     (StatusCode::SEE_OTHER, [("location", "/ui/devices")]).into_response()
 }
 
-
-
-
 fn public_router(st: Arc<AppState>) -> Router {
     Router::new()
         .route("/mcp", post(mcp_endpoint))
@@ -2994,9 +3068,18 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
     let mut r = Router::new()
         .route("/", get(root))
         .route("/ui", get(ui))
-        .route("/ui/login", get(console::login_page).post(console::login_submit))
-        .route("/ui/init", get(console::init_page).post(console::init_submit))
-        .route("/ui/reset", get(console::reset_page).post(console::reset_submit))
+        .route(
+            "/ui/login",
+            get(console::login_page).post(console::login_submit),
+        )
+        .route(
+            "/ui/init",
+            get(console::init_page).post(console::init_submit),
+        )
+        .route(
+            "/ui/reset",
+            get(console::reset_page).post(console::reset_submit),
+        )
         .route(
             "/ui/authorize",
             get(console::authorize_page).post(console::authorize_submit),
@@ -3045,7 +3128,7 @@ fn internal_router(st: Arc<AppState>, standalone: bool) -> Router {
             .route("/icon-192.png", get(icon_192))
             .route("/icon-512.png", get(icon_512))
             .route("/apple-touch-icon.png", get(icon_touch))
-            }
+    }
     if st.cfg.debug {
         r = r
             .route("/debug/sync", get(debug_sync))
@@ -3078,8 +3161,8 @@ async fn main() {
             // The token goes to a file as well: reading it in the fnOS file
             // manager beats `docker compose logs | grep` for the operator, and
             // a LAN browser never needs it at all.
-            let token_path = std::path::Path::new(&st.cfg.setup_path)
-                .with_file_name("setup-token.txt");
+            let token_path =
+                std::path::Path::new(&st.cfg.setup_path).with_file_name("setup-token.txt");
             let wrote = std::fs::write(&token_path, format!("{}\n", st.setup_token)).is_ok();
             eprintln!("setup token: {}", st.setup_token);
             eprintln!(
@@ -3093,7 +3176,9 @@ async fn main() {
     } else {
         let mut c = st.client.lock().expect("client lock");
         let logged = if st.cfg.auth_mode == "manual" {
-            eprintln!("manual authorization mode — open /ui/authorize to lend credentials for this run");
+            eprintln!(
+                "manual authorization mode — open /ui/authorize to lend credentials for this run"
+            );
             Ok(())
         } else if st.cfg.auth_mode == "pwa" {
             eprintln!(
@@ -3121,7 +3206,8 @@ async fn main() {
                 // (via /healthz) whether auth_mode="device" is even possible.
                 match c.capabilities() {
                     Ok(list) => {
-                        let names: Vec<String> = list.iter().map(|x| x.as_str().to_string()).collect();
+                        let names: Vec<String> =
+                            list.iter().map(|x| x.as_str().to_string()).collect();
                         if names.is_empty() {
                             eprintln!("passwordless: no device endpoints upstream (PRs unmerged)");
                         } else {
@@ -3346,8 +3432,14 @@ mod collections_tests {
     fn lookup_prefers_id_then_label_ignoring_case() {
         let cfg = Config {
             collections: vec![
-                Coll { id: "aaaaaaaa-1".into(), label: "team".into() },
-                Coll { id: "bbbbbbbb-2".into(), label: "DB".into() },
+                Coll {
+                    id: "aaaaaaaa-1".into(),
+                    label: "team".into(),
+                },
+                Coll {
+                    id: "bbbbbbbb-2".into(),
+                    label: "DB".into(),
+                },
             ],
             ..base_cfg()
         };
@@ -3375,7 +3467,10 @@ mod setup_state_tests {
             email: String::new(),
             password: String::new(),
             org_id: "org".into(),
-            collections: vec![Coll { id: "col".into(), label: "x".into() }],
+            collections: vec![Coll {
+                id: "col".into(),
+                label: "x".into(),
+            }],
             upstream_note: String::new(),
             db_path: "/tmp/r.jsonl".into(),
             gate_token: String::new(),
@@ -3406,7 +3501,12 @@ mod setup_state_tests {
             devices_path: "/tmp/d.jsonl".into(),
             device_prefix: "wg".into(),
             ntfy_public: "https://ntfy.sh".into(),
-            ntfy: ntfy::Ntfy::new("https://ntfy.sh".into(), String::new(), String::new(), false),
+            ntfy: ntfy::Ntfy::new(
+                "https://ntfy.sh".into(),
+                String::new(),
+                String::new(),
+                false,
+            ),
             setup_path: "/tmp/setup.json".into(),
             login_probe: None,
             login_require_internal: false,

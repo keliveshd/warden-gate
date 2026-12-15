@@ -230,7 +230,10 @@ mod tests {
         .expect("write");
         let d = Deny::load(path.to_str().expect("utf8"));
         let pats: Vec<&str> = d.rules.iter().map(|r| r.pattern.as_str()).collect();
-        assert_eq!(pats, vec!["prod-db-root", "#hashtag-item", "plus-item", "plain-item"]);
+        assert_eq!(
+            pats,
+            vec!["prod-db-root", "#hashtag-item", "plus-item", "plain-item"]
+        );
         assert!(d.error.is_none());
         assert!(d.refusal("plain-item").is_some());
         std::fs::remove_file(&path).ok();

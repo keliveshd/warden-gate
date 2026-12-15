@@ -51,12 +51,7 @@ pub fn export(st: &crate::AppState) -> Value {
         .iter()
         .map(|c| json!({ "id": c.id, "label": c.label }))
         .collect();
-    let requests = st
-        .store
-        .rows
-        .lock()
-        .map(|r| r.clone())
-        .unwrap_or_default();
+    let requests = st.store.rows.lock().map(|r| r.clone()).unwrap_or_default();
     json!({
         "format": FORMAT,
         "written_at": crate::store::now(),
@@ -88,15 +83,16 @@ pub fn import(st: &crate::AppState, bundle: &Value) -> Result<Report, String> {
         serde_json::from_value(take("devices")).map_err(|e| format!("devices 解析失败：{e}"))?;
     let requests: Vec<crate::store::Request> =
         serde_json::from_value(take("requests")).map_err(|e| format!("requests 解析失败：{e}"))?;
-    let subs: Vec<crate::push::Subscription> =
-        serde_json::from_value(take("push_subs")).map_err(|e| format!("push_subs 解析失败：{e}"))?;
+    let subs: Vec<crate::push::Subscription> = serde_json::from_value(take("push_subs"))
+        .map_err(|e| format!("push_subs 解析失败：{e}"))?;
 
-    let mut report = Report::default();
-    report.devices = st.devices.merge(devices);
     let (counts, refused) = st.store.merge_detailed(requests);
-    report.requests = counts;
-    report.refused = refused;
-    report.push = st.push.merge(subs);
+    let report = Report {
+        devices: st.devices.merge(devices),
+        requests: counts,
+        refused,
+        push: st.push.merge(subs),
+    };
     eprintln!(
         "backup: import devices +{} / skip {}, requests +{} / skip {}, push +{} / skip {}",
         report.devices.0,

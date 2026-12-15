@@ -283,10 +283,7 @@ impl Pusher {
 
     /// Snapshot of every live subscription, for the device console.
     pub fn subs(&self) -> Vec<Subscription> {
-        self.subs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Additive import from a backup: endpoints that already exist are skipped.

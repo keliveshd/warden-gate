@@ -390,8 +390,8 @@ fn store_window_allows(
     window: u64,
 ) -> bool {
     rows.iter().any(|r| {
-        let same_coll =
-            r.collection_id == coll_id || (r.collection_id.trim().is_empty() && coll_id == default_id);
+        let same_coll = r.collection_id == coll_id
+            || (r.collection_id.trim().is_empty() && coll_id == default_id);
         same_coll
             && matches!(
                 r.status.as_str(),

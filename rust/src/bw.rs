@@ -2,10 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use rsa::RsaPrivateKey;
-use serde::{Deserialize, Serialize};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use rsa::RsaPrivateKey;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::crypto::{self, EncString, Result, SymKey};
@@ -193,7 +193,7 @@ impl Client {
         let auth = format!("Bearer {}", session.token);
         let mut supported = Vec::new();
         for (path, capability) in CANDIDATES.iter() {
-            let url = self.url(*path);
+            let url = self.url(path);
             // `.timeout()` consumes and returns the request, so it has to stay
             // in the builder chain (ureq 2.x).
             let attempt = self
@@ -261,11 +261,18 @@ impl Client {
         // key look mandatory.
         let auth_key = crypto::stretch_auth_key(&master)?;
         let candidates = [
-            ("auth", crypto::master_password_hash(&auth_key, &self.creds.password)),
-            ("master", crypto::master_password_hash(&master, &self.creds.password)),
+            (
+                "auth",
+                crypto::master_password_hash(&auth_key, &self.creds.password),
+            ),
+            (
+                "master",
+                crypto::master_password_hash(&master, &self.creds.password),
+            ),
         ];
 
-        let fetch_mode = if !self.creds.client_id.is_empty() && !self.creds.client_secret.is_empty() {
+        let fetch_mode = if !self.creds.client_id.is_empty() && !self.creds.client_secret.is_empty()
+        {
             Fetch::ApiKey
         } else {
             Fetch::Password
@@ -498,8 +505,6 @@ impl Client {
         }
     }
 
-    /// Refresh organisation keys and the collection list.
-
     /// Whether a live session exists (used by the console banner).
     /// Forget the minted token and decrypted keys (the `/ui/lock` button).
     /// The caller is responsible for dropping any separately held vault key.
@@ -525,7 +530,9 @@ impl Client {
     /// stored user key unwraps the account key (and with it every org key).
     pub fn login_with_key(&mut self, key_b64: &str) -> Result<()> {
         if self.creds.client_id.trim().is_empty() || self.creds.client_secret.trim().is_empty() {
-            return crypto::err("只保存密钥的模式还需要这个账号的 API key（client_id + client_secret）来换 token");
+            return crypto::err(
+                "只保存密钥的模式还需要这个账号的 API key（client_id + client_secret）来换 token",
+            );
         }
         let raw = match B64.decode(key_b64.trim()) {
             Ok(v) => v,

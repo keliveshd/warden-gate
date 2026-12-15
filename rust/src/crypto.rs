@@ -371,7 +371,10 @@ mod hash_tests {
     fn master_password_hash_matches_the_reference_formula() {
         let master = derive_master_key("corr3ct horse", "unit@example.com", 0, 600_000, None, None)
             .expect("master");
-        assert_eq!(B64.encode(&master), "gXFO51jaJbj4/8oUgxwRoQHwOrn47xJtS7FErb+pMKw=");
+        assert_eq!(
+            B64.encode(&master),
+            "gXFO51jaJbj4/8oUgxwRoQHwOrn47xJtS7FErb+pMKw="
+        );
         let auth = stretch_auth_key(&master).expect("auth");
         assert_eq!(
             master_password_hash(&auth, "corr3ct horse"),

@@ -84,10 +84,9 @@ impl Ttl {
                             "第 {} 行类型看不懂：{kind:?} 不是 request / redeem / store 之一",
                             i + 1
                         )),
-                        (None, k) if me.rules.iter().any(|(x, _)| x == k) => Some(format!(
-                            "第 {} 行重复定义了 {k}：同一类型只写一次",
-                            i + 1
-                        )),
+                        (None, k) if me.rules.iter().any(|(x, _)| x == k) => {
+                            Some(format!("第 {} 行重复定义了 {k}：同一类型只写一次", i + 1))
+                        }
                         (None, k) if k != "store" && secs == 0 => Some(format!(
                             "第 {} 行 {k} 不能是 0 秒（只有 store 允许写 0 表示关闭）",
                             i + 1
@@ -114,10 +113,7 @@ impl Ttl {
     }
 
     fn get(&self, kind: &str) -> Option<u64> {
-        self.rules
-            .iter()
-            .find(|(k, _)| k == kind)
-            .map(|(_, s)| *s)
+        self.rules.iter().find(|(k, _)| k == kind).map(|(_, s)| *s)
     }
 
     /// Pending window for a newly filed request.
@@ -175,7 +171,10 @@ mod ttl_tests {
         assert_eq!(t.request_seconds(3600), 120);
         assert_eq!(t.redeem_seconds(600), 30);
         assert_eq!(t.store_window(), 0);
-        assert_eq!(t.lines(), vec!["request → 120 秒", "redeem → 30 秒", "store → 0 秒"]);
+        assert_eq!(
+            t.lines(),
+            vec!["request → 120 秒", "redeem → 30 秒", "store → 0 秒"]
+        );
         std::fs::remove_file(&p).unwrap();
     }
 
